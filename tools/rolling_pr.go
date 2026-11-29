@@ -1152,20 +1152,7 @@ func (e *gitEnv) writeThemeFiles(theme Theme, input RollingPRInput, skip map[str
 	}
 	written = append(written, hygieneWritten...)
 
-	droppedSet := make(map[string]bool, len(dropped))
-	for _, id := range dropped {
-		droppedSet[id] = true
-	}
-	existing := make(map[string]bool, len(existingCited))
-	for _, id := range existingCited {
-		existing[id] = true
-	}
-	var newlyCited []string
-	for _, m := range theme.Members {
-		if !existing[m] && !droppedSet[m] {
-			newlyCited = append(newlyCited, m)
-		}
-	}
+	newlyCited := newlyCitedMembers(theme, existingCited, dropped)
 	cited := len(theme.Members) - len(dropped)
 	whatChanged := fmt.Sprintf("new theme compiled from %d learnings", cited)
 	if len(existingCited) > 0 {
@@ -1185,6 +1172,27 @@ func (e *gitEnv) writeThemeFiles(theme Theme, input RollingPRInput, skip map[str
 		SkippedFiles:  sortedBoolKeys(skip),
 	}
 	return written, article, nil
+}
+
+// newlyCitedMembers returns the theme's member identities that are neither
+// already cited by the existing article nor dropped at the sanitization
+// gate, in theme-member order.
+func newlyCitedMembers(theme Theme, existingCited, dropped []string) []string {
+	droppedSet := make(map[string]bool, len(dropped))
+	for _, id := range dropped {
+		droppedSet[id] = true
+	}
+	existing := make(map[string]bool, len(existingCited))
+	for _, id := range existingCited {
+		existing[id] = true
+	}
+	var newlyCited []string
+	for _, m := range theme.Members {
+		if !existing[m] && !droppedSet[m] {
+			newlyCited = append(newlyCited, m)
+		}
+	}
+	return newlyCited
 }
 
 // applyLearningHygiene applies the theme's supersession hygiene to the

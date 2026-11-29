@@ -38,23 +38,8 @@ func TestEdgeCase_EmptyScopePostsNothingAndLeavesPRs(t *testing.T) {
 	}
 	vault := initRollingPRFixture(t, texts)
 
-	// The prior cycle's default-branch state: one compiled article
-	// already cites every learning (a new weekly run has nothing in
-	// scope), and the vault config pins the default-branch ref so
-	// gitref resolution is hermetic — the pattern from
-	// initDistillFixtureRepo in scope_test.go.
-	citing := "---\ntier: draft\nsources:\n"
-	for _, id := range []string{alice, bob} {
-		citing += "  - " + id + "\n"
-	}
-	citing += "topic: auth\n---\n\n# Authentication\n\nPrior compiled knowledge.\n"
-	writeFixtureFile(t, vault, distillCompiledPrefix+"auth.md", citing)
-	writeFixtureFile(t, vault, ".uf/dewey/config.yaml", "default_branch_ref: origin/main\n")
-	rollingGit(t, vault, "add", ".")
-	rollingGit(t, vault, "commit", "-q", "-m", "chore: cite every learning and pin fixture ref")
-	rollingGit(t, vault, "push", "-q", "origin", "main")
-
-	// A prior weekly run's theme PR, still open under review.
+	// A prior weekly run's theme PR, opened while the learnings were
+	// still uncited and now open under review.
 	gh := newFakeGH(t, 11)
 	results, err := ManageRollingPRs(context.Background(),
 		RollingPROptions{VaultDir: vault, GhRunner: gh},
@@ -71,6 +56,22 @@ func TestEdgeCase_EmptyScopePostsNothingAndLeavesPRs(t *testing.T) {
 	if got, want := gh.calls, []string{"list", "create"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("prior run gh calls = %v, want %v", got, want)
 	}
+	// Since then the default branch moved on: one compiled article
+	// cites every learning (a new weekly run has nothing in
+	// scope), and the vault config pins the default-branch ref so
+	// gitref resolution is hermetic — the pattern from
+	// initDistillFixtureRepo in scope_test.go.
+	citing := "---\ntier: draft\nsources:\n"
+	for _, id := range []string{alice, bob} {
+		citing += "  - " + id + "\n"
+	}
+	citing += "topic: auth\n---\n\n# Authentication\n\nPrior compiled knowledge.\n"
+	writeFixtureFile(t, vault, distillCompiledPrefix+"auth.md", citing)
+	writeFixtureFile(t, vault, ".uf/dewey/config.yaml", "default_branch_ref: origin/main\n")
+	rollingGit(t, vault, "add", ".")
+	rollingGit(t, vault, "commit", "-q", "-m", "chore: cite every learning and pin fixture ref")
+	rollingGit(t, vault, "push", "-q", "origin", "main")
+
 	branch := AssignThemeBranches([]string{"auth"})["auth"]
 	prTip := remoteSHA(t, vault, branch)
 

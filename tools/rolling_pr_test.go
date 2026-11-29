@@ -495,6 +495,12 @@ type fakeGH struct {
 	createBodies   []string
 	editBodies     map[int]string
 	editLabels     map[int][]string
+	createArgs     [][]string
+	// labelsCreated records gh label create calls (kept out of calls,
+	// so call-sequence assertions stay as they were); existingLabels
+	// answer "already exists".
+	labelsCreated  []string
+	existingLabels map[string]bool
 }
 
 func newFakeGH(t *testing.T, firstPR int) *fakeGH {
@@ -510,6 +516,13 @@ func newFakeGH(t *testing.T, firstPR int) *fakeGH {
 // rolling-PR code makes.
 func (f *fakeGH) Run(_ context.Context, _ string, args []string) (string, string, int, error) {
 	f.t.Helper()
+	if len(args) >= 3 && args[0] == "label" && args[1] == "create" {
+		f.labelsCreated = append(f.labelsCreated, args[2])
+		if f.existingLabels[args[2]] {
+			return "", "label with name \"" + args[2] + "\" already exists; use `--force` to update its color and description", 1, nil
+		}
+		return "", "", 0, nil
+	}
 	if len(args) < 2 || args[0] != "pr" {
 		return "", "", 0, fmt.Errorf("fakeGH: unexpected gh args %v", args)
 	}
@@ -526,6 +539,7 @@ func (f *fakeGH) Run(_ context.Context, _ string, args []string) (string, string
 		}
 		return string(out) + "\n", "", 0, nil
 	case "create":
+		f.createArgs = append(f.createArgs, append([]string(nil), args...))
 		var body string
 		for i := 2; i+1 < len(args); i += 2 {
 			if args[i] == "--body-file" {

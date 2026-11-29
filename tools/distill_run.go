@@ -50,6 +50,16 @@ const distillRunStateSchema = 1
 // distillStateDir.
 var runIDPattern = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}-[0-9a-f]{8}$`)
 
+// distillTempPattern is the os.CreateTemp pattern for the atomic writes
+// of run state files and run artifacts, so a temp file left by a killed
+// process is recognizably the distill pipeline's.
+const distillTempPattern = ".distill-*.tmp"
+
+// distillRunStateTTL is how long a run state file is kept. A run is only
+// useful until its later stages run (or it goes stale), so recording a
+// new run prunes state files and leftover temp files older than this.
+const distillRunStateTTL = 7 * 24 * time.Hour
+
 // errStaleRun marks a run whose vault HEAD or scope moved since scope
 // recorded it.
 var errStaleRun = errors.New("stale distill run")
@@ -122,6 +132,9 @@ func saveDistillRunState(vaultDir string, state distillRunState) error {
 		return err
 	}
 	dir := filepath.Dir(path)
+	if err := refuseSymlinkedStateDir(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("distill run: create state dir: %w", err)
 	}
@@ -135,13 +148,64 @@ func saveDistillRunState(vaultDir string, state distillRunState) error {
 	if err != nil {
 		return fmt.Errorf("distill run: marshal state: %w", err)
 	}
-	return writeFileAtomic(path, append(data, '\n'), 0o644)
+	return writeFileAtomicWithPattern(path, append(data, '\n'), 0o644, distillTempPattern)
+}
+
+// refuseSymlinkedStateDir refuses a state directory that is a symlink:
+// a symlink committed at that path would send run state (and the
+// .gitignore written beside it) outside the vault. A missing directory
+// is fine — saveDistillRunState creates it.
+func refuseSymlinkedStateDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("distill run: stat state dir: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("distill run: %s is a symlink; refusing to read or write run state through it", distillStateDir)
+	}
+	return nil
+}
+
+// pruneDistillRunStates removes run state files and leftover temp files
+// in the state directory last modified before now minus
+// distillRunStateTTL, and returns how many it removed. Pruning is best
+// effort: a file that cannot be removed is left for the next run.
+func pruneDistillRunStates(vaultDir string, now time.Time) int {
+	dir := filepath.Join(vaultDir, distillStateDir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	cutoff := now.Add(-distillRunStateTTL)
+	removed := 0
+	for _, e := range entries {
+		name := e.Name()
+		isState := runIDPattern.MatchString(strings.TrimSuffix(name, ".json")) && strings.HasSuffix(name, ".json")
+		isTemp := strings.HasPrefix(name, ".distill-") && strings.HasSuffix(name, ".tmp")
+		if !e.Type().IsRegular() || (!isState && !isTemp) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if os.Remove(filepath.Join(dir, name)) == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 // loadDistillRunState reads and decodes the state file for runID.
 func loadDistillRunState(vaultDir, runID string) (distillRunState, error) {
 	path, err := distillRunStatePath(vaultDir, runID)
 	if err != nil {
+		return distillRunState{}, err
+	}
+	if err := refuseSymlinkedStateDir(filepath.Dir(path)); err != nil {
 		return distillRunState{}, err
 	}
 	data, err := os.ReadFile(path)
@@ -192,8 +256,14 @@ func (d *Distill) checkRunFresh(ctx context.Context, state distillRunState) erro
 		return fmt.Errorf("distill run %s: recompute scope: %w", state.RunID, err)
 	}
 	if scopeDigest(scope.InScope) != state.ScopeDigest {
-		return fmt.Errorf("%w %s: scope changed since scope ran (%d in scope then, %d now) — call the scope tool again and use its new run_id",
-			errStaleRun, state.RunID, len(state.InScope), len(scope.InScope))
+		hint := ""
+		if state.Provenance == ScopeProvenanceDegraded || scope.Provenance == ScopeProvenanceDegraded {
+			// The degraded leg unions in store learnings, which background
+			// indexing may still be restoring right after server start.
+			hint = " (scope is in degraded filesystem mode, which includes store learnings; if the server just started, background indexing may still be restoring them — wait for it to finish)"
+		}
+		return fmt.Errorf("%w %s: scope changed since scope ran (%d in scope then, %d now)%s — call the scope tool again and use its new run_id",
+			errStaleRun, state.RunID, len(state.InScope), len(scope.InScope), hint)
 	}
 	return nil
 }

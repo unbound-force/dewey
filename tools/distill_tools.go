@@ -214,6 +214,7 @@ func (d *Distill) recordScopeRun(ctx context.Context, scope ScopeSet, backlogFro
 	if err := saveDistillRunState(d.vaultPath, state); err != nil {
 		return "", err
 	}
+	pruneDistillRunStates(d.vaultPath, now)
 	return runID, nil
 }
 
@@ -505,7 +506,11 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 	// (FR-021): every theme grouped, every PR created or updated, and
 	// the scope size the themes partition. It is written before the
 	// first theme and rewritten after each one, so a cancelled call
-	// still leaves the themes it finished on record.
+	// still leaves the themes it finished on record. Because it is
+	// written first, a run that ManageRollingPRs refuses before any
+	// theme (a dirty tracked tree, a failed gh pr list, an invalid
+	// branch) is also on record: status incomplete, no completed
+	// themes, and the refusal as its error.
 	rec := newDistillRunRecorder(d.vaultPath, input.RunID, themes)
 	artifact, err := rec.start()
 	if err != nil {

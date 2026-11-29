@@ -346,7 +346,7 @@ func RewriteDistillRunArtifact(path string, record DistillRunRecord) error {
 	if err != nil {
 		return fmt.Errorf("distill run artifact: marshal: %w", err)
 	}
-	if err := writeFileAtomic(path, append(data, '\n'), 0o644); err != nil {
+	if err := writeFileAtomicWithPattern(path, append(data, '\n'), 0o644, distillTempPattern); err != nil {
 		return fmt.Errorf("distill run artifact: %w", err)
 	}
 	return nil

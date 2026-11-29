@@ -377,6 +377,37 @@ func TestRecordNoOpDistillRun(t *testing.T) {
 	}
 }
 
+func TestNewlyCitedMembers(t *testing.T) {
+	theme := Theme{Name: "auth", Members: []string{"auth-1", "auth-2", "auth-3", "auth-4"}}
+
+	// No existing citations and no drops: every member is newly cited,
+	// in theme-member order.
+	got := newlyCitedMembers(theme, nil, nil)
+	if want := []string{"auth-1", "auth-2", "auth-3", "auth-4"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("no existing citations, no drops: got %v, want %v", got, want)
+	}
+
+	// Existing article citations and sanitization drops each filter a
+	// member; survivors keep theme-member order.
+	got = newlyCitedMembers(theme, []string{"auth-2"}, []string{"auth-4"})
+	if want := []string{"auth-1", "auth-3"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("existing and dropped members filtered: got %v, want %v", got, want)
+	}
+
+	// A member both already cited and dropped filters once — the sets
+	// overlap without double counting or leaking through.
+	got = newlyCitedMembers(theme, []string{"auth-1", "auth-2"}, []string{"auth-2", "auth-3"})
+	if want := []string{"auth-4"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("overlapping existing and dropped sets: got %v, want %v", got, want)
+	}
+
+	// Every member filtered out yields no newly-cited entries.
+	got = newlyCitedMembers(theme, []string{"auth-1", "auth-2", "auth-3", "auth-4"}, nil)
+	if len(got) != 0 {
+		t.Errorf("all members filtered: got %v, want none", got)
+	}
+}
+
 // Rolling-PR orchestration tests (specs/018-weekly-distill-automation,
 // T035; contracts/rolling-pr.md Tests). The fixture tests run real git
 // against a bare remote with gh scripted (fakeGH), so the branch, rebase,

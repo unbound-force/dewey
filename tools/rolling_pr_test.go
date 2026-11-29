@@ -529,9 +529,19 @@ type fakeGH struct {
 	createArgs     [][]string
 	// labelsCreated records gh label create calls (kept out of calls,
 	// so call-sequence assertions stay as they were); existingLabels
-	// answer "already exists".
-	labelsCreated  []string
-	existingLabels map[string]bool
+	// answer "already exists". createdLabels models the repository's
+	// label registry: label create populates it, and pr create --label
+	// / pr edit --add-label fail on a label neither created nor
+	// pre-existing — the exact failure ensureLabels exists to prevent
+	// (#295). failLabelCreate scripts a non-"already exists" label
+	// create failure; runErr fails the Run call outright; orderedCalls
+	// records every invocation, labels included, in call order.
+	labelsCreated   []string
+	existingLabels  map[string]bool
+	createdLabels   map[string]bool
+	failLabelCreate map[string]string
+	runErr          error
+	orderedCalls    []string
 }
 
 func newFakeGH(t *testing.T, firstPR int) *fakeGH {
@@ -547,11 +557,22 @@ func newFakeGH(t *testing.T, firstPR int) *fakeGH {
 // rolling-PR code makes.
 func (f *fakeGH) Run(_ context.Context, _ string, args []string) (string, string, int, error) {
 	f.t.Helper()
+	f.orderedCalls = append(f.orderedCalls, strings.Join(args, " "))
+	if f.runErr != nil {
+		return "", "", 0, f.runErr
+	}
 	if len(args) >= 3 && args[0] == "label" && args[1] == "create" {
 		f.labelsCreated = append(f.labelsCreated, args[2])
-		if f.existingLabels[args[2]] {
+		if f.existingLabels[args[2]] || f.createdLabels[args[2]] {
 			return "", "label with name \"" + args[2] + "\" already exists; use `--force` to update its color and description", 1, nil
 		}
+		if msg := f.failLabelCreate[args[2]]; msg != "" {
+			return "", msg, 1, nil
+		}
+		if f.createdLabels == nil {
+			f.createdLabels = map[string]bool{}
+		}
+		f.createdLabels[args[2]] = true
 		return "", "", 0, nil
 	}
 	if len(args) < 2 || args[0] != "pr" {
@@ -571,6 +592,11 @@ func (f *fakeGH) Run(_ context.Context, _ string, args []string) (string, string
 		return string(out) + "\n", "", 0, nil
 	case "create":
 		f.createArgs = append(f.createArgs, append([]string(nil), args...))
+		for i := 2; i+1 < len(args); i += 2 {
+			if args[i] == "--label" && !f.knownLabel(args[i+1]) {
+				return "", fmt.Sprintf("could not add label: %q not found", args[i+1]), 1, nil
+			}
+		}
 		var body string
 		for i := 2; i+1 < len(args); i += 2 {
 			if args[i] == "--body-file" {
@@ -608,6 +634,9 @@ func (f *fakeGH) Run(_ context.Context, _ string, args []string) (string, string
 				}
 				body = string(raw)
 			case "--add-label":
+				if !f.knownLabel(args[i+1]) {
+					return "", fmt.Sprintf("could not add label: %q not found", args[i+1]), 1, nil
+				}
 				addLabels = append(addLabels, args[i+1])
 			}
 		}
@@ -617,6 +646,12 @@ func (f *fakeGH) Run(_ context.Context, _ string, args []string) (string, string
 	default:
 		return "", "", 0, fmt.Errorf("fakeGH: unexpected gh subcommand %v", args)
 	}
+}
+
+// knownLabel reports whether the fake registry holds the label: created
+// this run or pre-seeded through existingLabels.
+func (f *fakeGH) knownLabel(label string) bool {
+	return f.createdLabels[label] || f.existingLabels[label]
 }
 
 // racingGitRunner simulates a concurrently running distiller: just
@@ -870,6 +905,12 @@ func TestManageRollingPRs_SecondRunUpdatesPreservesHumanCommit(t *testing.T) {
 	article := remoteFile(t, vault, branch, distillCompiledPrefix+"auth.md")
 	if !strings.Contains(article, "## "+bob) {
 		t.Errorf("article missing the new member %s:\n%s", bob, article)
+	}
+	if !strings.Contains(article, "## "+alice) {
+		t.Errorf("article missing the first-run member %s:\n%s", alice, article)
+	}
+	if !strings.Contains(article, "Alice's auth learning.") {
+		t.Errorf("first-run member prose replaced instead of preserved:\n%s", article)
 	}
 }
 

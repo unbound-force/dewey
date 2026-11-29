@@ -233,8 +233,8 @@ func TestDistillGroupingConfig_ReachesGroupLearners(t *testing.T) {
 			t.Fatalf("default threshold: decision = %+v, want embedding assignment onto mid", d)
 		}
 		d := run(t, "distill:\n  similarity_threshold: 0.7\n", articles, emb)
-		if d.Source == DecisionEmbeddingDistance || d.TargetTheme == "mid" {
-			t.Errorf("threshold 0.7: decision = %+v, want the 0.6 match rejected", d)
+		if d.Source != DecisionTagFallback || d.TargetTheme != "auth" {
+			t.Errorf("threshold 0.7: decision = %+v, want the 0.6 match rejected and a tag fallback onto auth", d)
 		}
 	})
 

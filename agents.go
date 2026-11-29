@@ -245,8 +245,9 @@ configuration.
 
 ## Widening rule
 
-Only a profile in the user's global opencode-supervisor config
-(opencode/supervisor/config.json) matching command "dewey-distill-auto" may
+Only a profile in the user's global opencode-supervisor config file (named
+here in words: the supervisor blocks tool calls that carry its path) matching
+command "dewey-distill-auto" may
 narrow or widen this allowlist; repository-local supervisor config for
 distiller is ignored. Verified by config-precedence test where repo-local
 "question" add remains denied.

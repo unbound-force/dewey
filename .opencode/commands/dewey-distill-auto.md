@@ -49,10 +49,13 @@ Any other argument is ignored — a caller that still appends a trigger
 reference such as `#N` gets exactly the run `/dewey-distill-auto` would
 perform.
 
-Prerequisite: the user's global opencode-supervisor config must carry a
-profile matching this command (`"match": {"command": "dewey-distill-auto"}`
-in `opencode/supervisor/config.json` under the XDG or home config root);
-`dewey gate distill-unattended` refuses until it does.
+Prerequisite: the user's global opencode-supervisor config file (the
+supervisor's own config under the user's XDG or home config root, never this
+repository) must carry a profile matching this command
+(`"match": {"command": "dewey-distill-auto"}`); `dewey gate distill-unattended`
+refuses until it does. That file is engineer-authored supervisor state: refer
+to it in words only, never by its path, in any tool argument. The supervisor
+blocks every tool call that names it, and no approval unblocks that.
 
 <protect>
 ## Instructions
@@ -164,4 +167,4 @@ via merge of `human-gate` PR enables #203 trust derivation (`dewey doctor` shows
 - Never call `promote` or validate without human merge.
 - Keep API keys out of logs.
 </protect>
-<!-- dewey:scaffold dev sha256:c160c5f963144495d9d356689db4ec55e3bf4bf69b3c8d905282425fefbac4d4 -->
+<!-- dewey:scaffold dev sha256:96e4af1c0d6fa67ec825db6cf74cfd3aab8fcdf998d71270c8c4f0410a49d5e7 -->

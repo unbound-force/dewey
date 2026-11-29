@@ -8936,3 +8936,42 @@ func TestInitCmd_PreservesNonMapDeweyLikeCommand(t *testing.T) {
 		t.Errorf("user-authored command was modified: got %q, want byte-identical %q", got, notes)
 	}
 }
+
+// TestDoctorCmd_DistillGroupingCalibration verifies the Embedding Layer
+// section reports the distill grouping threshold and tie margin with
+// their sources, the recalibration note, and invalid values as WARN.
+func TestDoctorCmd_DistillGroupingCalibration(t *testing.T) {
+	tmpDir := t.TempDir()
+	deweyDir := filepath.Join(tmpDir, deweyWorkspaceDir)
+	if err := os.MkdirAll(deweyDir, 0o755); err != nil {
+		t.Fatalf("mkdir .uf/dewey: %v", err)
+	}
+	cfgPath := filepath.Join(deweyDir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("distill:\n  similarity_threshold: 0.62\n  tie_margin: 0.5\n"), 0o644); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+	// Isolate from developer's global config (~/.config/dewey/config.yaml).
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	var buf bytes.Buffer
+	runDoctorChecks(&buf, tmpDir)
+	output := buf.String()
+
+	for _, want := range []string{
+		"distill grouping",
+		"similarity_threshold=0.62 (" + cfgPath + ")",
+		"tie_margin=0.05 (default)",
+		"recalibrate distill.similarity_threshold and distill.tie_margin when embedding.model changes",
+		"distill.tie_margin 0.5 is outside [0,0.5)",
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("doctor output missing %q, got:\n%s", want, output)
+		}
+	}
+	embedIdx := strings.Index(output, "Embedding Layer")
+	distillIdx := strings.Index(output, "distill grouping")
+	synthIdx := strings.Index(output, "Synthesis Layer")
+	if embedIdx < 0 || distillIdx < embedIdx || (synthIdx >= 0 && distillIdx > synthIdx) {
+		t.Errorf("distill grouping should render inside the Embedding Layer section (embed=%d distill=%d synth=%d)", embedIdx, distillIdx, synthIdx)
+	}
+}

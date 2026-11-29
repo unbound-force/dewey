@@ -188,6 +188,10 @@ type distillGroupResult struct {
 	// (false means the documented tag-centroid degraded mode; each
 	// AssignmentDecision.Source records the mode per member).
 	EmbeddingsAvailable bool `json:"embeddings_available"`
+	// Grouping records the similarity threshold and tie margin this run
+	// grouped with, and where each came from, so a run's decisions can
+	// be traced to the calibration that produced them.
+	Grouping DistillGroupingConfig `json:"grouping"`
 }
 
 // GroupLearners implements the `group_learners` MCP tool: merge the
@@ -214,10 +218,14 @@ func (d *Distill) GroupLearners(ctx context.Context, _ *mcp.CallToolRequest, inp
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
-	themes := GroupLearners(ctx, groupInput, GroupOptions{Embedder: d.embedder})
+	grouping := ReadDistillGroupingConfig(filepath.Join(d.vaultPath, deweyWorkspaceDir))
+	opts := GroupOptions{Embedder: d.embedder}
+	grouping.apply(&opts)
+	themes := GroupLearners(ctx, groupInput, opts)
 	payload := distillGroupResult{
 		Themes:              themes,
 		EmbeddingsAvailable: d.embedder != nil,
+		Grouping:            grouping,
 	}
 	res, err := jsonTextResult(payload)
 	if err != nil {

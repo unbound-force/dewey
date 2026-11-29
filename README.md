@@ -760,6 +760,20 @@ Configuring this provider sends learning and source content to the configured en
 
 `compile` and `curate` hold the shared index lock while they synthesize, so `index`/`reindex` report "already in progress" during a long run. Prefer incremental compilation for large knowledge bases.
 
+#### Distill Grouping Calibration
+
+The unattended distill's `group_learners` step assigns each uncited learning to the closest compiled article by embedding cosine similarity. Two values in a `distill:` section of `config.yaml` control it:
+
+```yaml
+distill:
+  similarity_threshold: 0.5  # optional, default 0.5 — minimum cosine for an assignment, in (0,1)
+  tie_margin: 0.05           # optional, default 0.05 — top two candidates within this margin tie, in [0,0.5)
+```
+
+Each field resolves on its own: the per-vault `.uf/dewey/config.yaml` first, then the global `~/.config/dewey/config.yaml` (or `$XDG_CONFIG_HOME/dewey/config.yaml`), then the default. A value outside its range is logged as a warning and falls back to the default; it does not fall through to the global file. A `tie_margin` of `0` makes only identical similarities tie.
+
+Both values depend on how the embedding model spreads similarities, so **recalibrate them whenever `embedding.model` changes**. A threshold below the model's typical best match means every learning lands on an existing article and no new themes open. `group_learners` records the values it used, and where each came from, in its result's `grouping` field. `dewey doctor` shows them in the Embedding Layer section.
+
 #### Global Config
 
 Create `~/.config/dewey/config.yaml` (or `$XDG_CONFIG_HOME/dewey/config.yaml`) to set defaults for all vaults. Per-vault config overrides global.

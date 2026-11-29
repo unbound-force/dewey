@@ -208,3 +208,20 @@ func TestReadEmbeddingConfig_MaxChunkCharsEnvNegativeFallsBack(t *testing.T) {
 			cfg.MaxChunkChars, DefaultMaxChunkChars)
 	}
 }
+
+// TestGlobalConfigDir_HonorsXDGConfigHome verifies the exported global
+// config directory follows XDG_CONFIG_HOME, falling back to ~/.config.
+func TestGlobalConfigDir_HonorsXDGConfigHome(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	if got, want := GlobalConfigDir(), filepath.Join(xdg, "dewey"); got != want {
+		t.Errorf("GlobalConfigDir() = %q, want %q", got, want)
+	}
+
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", home)
+	if got, want := GlobalConfigDir(), filepath.Join(home, ".config", "dewey"); got != want {
+		t.Errorf("GlobalConfigDir() = %q, want %q", got, want)
+	}
+}

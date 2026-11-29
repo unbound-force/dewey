@@ -66,6 +66,15 @@ func globalConfigDir() string {
 	return filepath.Join(home, ".config", "dewey")
 }
 
+// GlobalConfigDir returns the global dewey config directory —
+// $XDG_CONFIG_HOME/dewey when XDG_CONFIG_HOME is set, else
+// ~/.config/dewey — or "" when the home directory cannot be resolved.
+// Other config readers (the distill grouping calibration) use it so the
+// global config.yaml resolves identically everywhere.
+func GlobalConfigDir() string {
+	return globalConfigDir()
+}
+
 // configFile represents the structure of config.yaml
 // relevant to embedding configuration.
 type configFile struct {

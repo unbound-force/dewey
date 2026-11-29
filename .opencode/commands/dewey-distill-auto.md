@@ -96,12 +96,22 @@ warning; malformed entries warned/skipped, run proceeds. Fallback when not git
 or no ref: scan `.uf/dewey/learnings/*.md` + SQLite `pages` namespace `learning`,
 provenance `filesystem:degraded` + warning, no panic. Never call `question`;
 assert via log grep `question` == 0. If `in_scope == ∅` write durable no-op
-artifact `.uf/dewey/distill-runs/<YYYYMMDD-HHMMSS>.json` `{schema: 1, run_at, scope_size:0, themes:[], prs_touched:[], no_op_reason:"empty scope"}` and exit — no PR, no
+artifact `.uf/dewey/distill-runs/<YYYYMMDD-HHMMSS>.json` `{schema: 2, run_at, scope_size:0, themes:[], prs_touched:[], no_op_reason:"empty scope"}` and exit — no PR, no
 comment.
+
+Otherwise the result carries a `run_id`: the server recorded the scope
+as a run. Keep only that `run_id` — never copy `in_scope`, themes,
+members, or decisions into a later call. Every later stage reads them from
+the run server-side.
 
 ### 2. Grouping Into Themes
 
-Call `group_learners` MCP tool with `in_scope` identities per `contracts/grouping.md`:
+Call `group_learners` MCP tool with `run_id` set to the scope result's
+`run_id` and nothing else, per `contracts/grouping.md`. The tool reads the
+scope from the run, records the themes back to it, and returns a summary
+(theme names, member counts, decision mix) — the full themes stay in the
+run. If it reports the run is stale (vault HEAD or scope changed since
+scope ran), call `scope` again and continue with the new `run_id`. Grouping:
 
 1. Build must-colocate components from `supersedes` frontmatter edges (FR-009).
 2. For each component compute closest compiled article via embedding cosine (Ollama/Vertex/OpenAI-compatible via `embed.NewEmbedderFromConfig`) or tag centroid.
@@ -110,8 +120,8 @@ Call `group_learners` MCP tool with `in_scope` identities per `contracts/groupin
 5. LLM judge (Jev) behind flag only if configured; server-side, every decision logged.
 
 Every `AssignmentDecision` persisted with `{source: embedding_distance|tag_fallback|supersession_coercion|tie_breaker|llm_judge, confidence 0..1, details}`. Embeddings
-unavailable → tag fallback, log degraded mode. Results: `themes: Theme[]` one per
-rolling PR.
+unavailable → tag fallback, log degraded mode. Results: one theme per
+rolling PR, recorded in the run.
 
 Sanitization gate: learnings scanned by `sanitize` per-source; critical/high
 findings (prompt injection, data URIs, exfiltration) dropped from synthesis
@@ -119,10 +129,14 @@ prompt; PR body notes `sanitization: dropped <id> (critical)`.
 
 ### 3. Rolling Per-Theme PRs with Review Queue Body
 
-Call `rolling_pr` MCP tool per `contracts/rolling-pr.md` (pass
-`dry_run: true` when invoked with `--dry-run`, then stop after the
-preview result — report the would-be per-theme actions and exit; no run
-artifact is recorded on a dry run):
+Call `rolling_pr` MCP tool once, with `run_id` set to the same `run_id`
+(plus optional per-theme `lint` findings), per `contracts/rolling-pr.md`. Never
+pass `themes`: the tool reads them from the run. Pass `dry_run: true` when
+invoked with `--dry-run`, then stop after the preview result — report the
+would-be per-theme actions and exit; no run artifact is recorded on a dry
+run. If the call fails or times out part-way, the run artifact already
+records the themes it finished (`status: incomplete`, `themes_completed`);
+report those and stop rather than retrying:
 
 Per theme `branch = dewey-distill/<sanitized>` where sanitize:
 lowercase → replace `[^a-z0-9]` with `-` → collapse `--` → trim `-` → `untagged` if empty → truncate base to 50 chars → append `-`+8-hex `sha256(theme)[:8]` → collision append `-2`/`-3` lexicographically. Max total `dewey-distill/<sanitized>` 80 chars; traversal `..`/`/` rejected; charset `[a-z0-9-_/]+`.
@@ -148,7 +162,7 @@ Review queue body per article (capped 65k, escaped Markdown for `[ ] ( ) ! # * _
 **Confidence**: avg + per-decision distances
 ```
 
-Also write durable artifact `.uf/dewey/distill-runs/<ts>.json` `{schema: 1, run_at, scope_size, themes, prs_touched:[{branch,pr_number,state,head_sha,human_commits_preserved}], no_op_reason?}` and log provenance. The `schema` field is the record's JSON schema version (1 today) so future field changes remain distinguishable across the append-only history.
+The tool also writes durable artifact `.uf/dewey/distill-runs/<ts>.json` `{schema: 2, run_at, run_id, status, scope_size, themes, themes_completed, prs_touched, no_op_reason?, error?}` — before the first theme, then after each — and logs provenance. The `schema` field is the record's JSON schema version (2 today) so future field changes remain distinguishable across the append-only history.
 
 ### 4. Report
 
@@ -167,4 +181,4 @@ via merge of `human-gate` PR enables #203 trust derivation (`dewey doctor` shows
 - Never call `promote` or validate without human merge.
 - Keep API keys out of logs.
 </protect>
-<!-- dewey:scaffold dev sha256:96e4af1c0d6fa67ec825db6cf74cfd3aab8fcdf998d71270c8c4f0410a49d5e7 -->
+<!-- dewey:scaffold dev sha256:bc01fc52c01ed9317dcd18001d8879ba2b1a0d983f198b8b6c3062ebcd08f3cf -->

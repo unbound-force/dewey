@@ -39,6 +39,11 @@ const (
 	// defaultTieMargin is the similarity window within which the top two
 	// candidates tie when GroupOptions does not set one.
 	defaultTieMargin = 0.05
+	// exactTieMargin is the GroupOptions.TieMargin sentinel requesting a
+	// margin of exactly 0 (only identical top similarities tie): a zero
+	// TieMargin already means "use defaultTieMargin", so a configured
+	// tie_margin of 0 is passed as this negative value instead.
+	exactTieMargin = -1
 	// tagMatchConfidence is the confidence of an exact tag→article
 	// assignment: a strong signal whose provenance is degraded (no
 	// semantic evidence), so it never reaches 1.0.
@@ -95,7 +100,8 @@ type GroupOptions struct {
 	// embedding assignment; zero selects defaultSimilarityThreshold.
 	SimilarityThreshold float64
 	// TieMargin is the similarity window within which the top two
-	// candidates count as a tie; zero selects defaultTieMargin.
+	// candidates count as a tie; zero selects defaultTieMargin and a
+	// negative value (exactTieMargin) selects a margin of 0.
 	TieMargin float64
 	// Judge is the future LLM-judge seam (T026): nil — the default and
 	// the MVP — never consults a model and grouping stays deterministic;
@@ -305,6 +311,25 @@ func componentTag(members []string) string {
 	return best
 }
 
+// effectiveGroupingParams resolves the threshold and tie margin one
+// grouping run uses from its options: a non-positive threshold selects
+// defaultSimilarityThreshold, a zero margin selects defaultTieMargin, and
+// a negative margin (exactTieMargin) selects 0.
+func effectiveGroupingParams(opts GroupOptions) (threshold, margin float64) {
+	threshold = opts.SimilarityThreshold
+	if threshold <= 0 {
+		threshold = defaultSimilarityThreshold
+	}
+	margin = opts.TieMargin
+	switch {
+	case margin == 0:
+		margin = defaultTieMargin
+	case margin < 0:
+		margin = 0
+	}
+	return threshold, margin
+}
+
 // GroupLearners groups one run's in-scope learnings into themes
 // (contracts/grouping.md Behavior): supersession components first, then
 // embeddings-first assignment onto existing compiled articles with a
@@ -315,14 +340,7 @@ func componentTag(members []string) string {
 // options — the one nondeterminism an Embedder brings is its vectors,
 // which the decision log records.
 func GroupLearners(ctx context.Context, input GroupInput, opts GroupOptions) []Theme {
-	threshold := opts.SimilarityThreshold
-	if threshold <= 0 {
-		threshold = defaultSimilarityThreshold
-	}
-	margin := opts.TieMargin
-	if margin <= 0 {
-		margin = defaultTieMargin
-	}
+	threshold, margin := effectiveGroupingParams(opts)
 
 	components := buildComponents(input)
 	useEmbeddings := opts.Embedder != nil && opts.Embedder.Available()

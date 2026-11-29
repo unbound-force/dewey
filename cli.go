@@ -1764,6 +1764,9 @@ func runDoctorChecks(w io.Writer, vaultPath string) {
 			dp("     Fix: dewey reindex\n")
 		}
 	}
+
+	// Distill grouping calibration — tuned to the embedding model above.
+	printDistillGroupingChecks(c, w, dp, deweyDir)
 	dp("\n")
 
 	// --- Synthesis Layer ---
@@ -3189,6 +3192,22 @@ func frontmatterTierOf(content []byte) string {
 		}
 	}
 	return ""
+}
+
+// printDistillGroupingChecks renders the distill grouping calibration
+// (distill.similarity_threshold and distill.tie_margin from config.yaml)
+// inside the Embedding Layer section, because both values depend on how
+// the embedding model spreads cosine similarities and must be
+// recalibrated when embedding.model changes. Invalid configured values
+// surface as WARN checks naming the file; the run falls back to defaults.
+func printDistillGroupingChecks(c *doctorCounter, w io.Writer, dp func(string, ...any), deweyDir string) {
+	cfg := tools.ResolveDistillGroupingConfig(deweyDir)
+	c.printCheck(w, "INFO", "distill grouping", fmt.Sprintf("similarity_threshold=%v (%s), tie_margin=%v (%s)",
+		cfg.SimilarityThreshold, cfg.SimilarityThresholdSource, cfg.TieMargin, cfg.TieMarginSource))
+	dp("     Note: calibrated per embedding model — recalibrate distill.similarity_threshold and distill.tie_margin when embedding.model changes\n")
+	for _, warning := range cfg.Warnings {
+		c.printCheck(w, "WARN", "distill config", warning)
+	}
 }
 
 // printVertexEmbeddingChecks renders the Embedding Layer section for the

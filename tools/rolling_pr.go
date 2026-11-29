@@ -524,6 +524,11 @@ type gitEnv struct {
 	baseBranch string // original branch name; "" when detached
 	name       string
 	email      string
+	// headOwner is the GitHub owner of the push remote, resolved once
+	// ("" when the remote URL names none); labelsEnsured records the
+	// PR labels already made sure of this run.
+	headOwner     *string
+	labelsEnsured map[string]bool
 }
 
 // runGit runs one git command, translating a non-zero exit into an error
@@ -1088,11 +1093,11 @@ func (e *gitEnv) planThemeWrites(ctx context.Context, theme Theme, input Rolling
 		probe(path)
 	}
 
-	articleContent, _, err := RenderDraftArticle(theme, input.Texts, DistillTierDraft)
+	currentArticle := e.gitShow(ctx, tracking, articlePath)
+	articleContent, _, err := RenderThemeArticle(currentArticle, theme, input.Texts, DistillTierDraft)
 	if err != nil {
 		return plan, err
 	}
-	currentArticle := e.gitShow(ctx, tracking, articlePath)
 	plan.existingCited = parseArticleSources(currentArticle)
 	if articleContent != "" {
 		// An empty render (all members dropped) never counts as a
@@ -1116,7 +1121,18 @@ func (e *gitEnv) planThemeWrites(ctx context.Context, theme Theme, input Rolling
 // written paths plus the theme's review-queue article section.
 func (e *gitEnv) writeThemeFiles(theme Theme, input RollingPRInput, skip map[string]bool, existingCited []string) ([]string, ReviewQueueArticle, error) {
 	articlePath := themeArticlePath(theme)
-	content, dropped, err := RenderDraftArticle(theme, input.Texts, DistillTierDraft)
+	// The article as checked out (the base's on the create path, the
+	// branch's on the update path): the render keeps it and adds to it.
+	base := ""
+	if raw, err := os.ReadFile(filepath.Join(e.dir, filepath.Clean(articlePath))); err == nil {
+		base = string(raw)
+	} else if !os.IsNotExist(err) {
+		return nil, ReviewQueueArticle{}, fmt.Errorf("distill rolling pr: read %s: %w", articlePath, err)
+	}
+	if existingCited == nil {
+		existingCited = parseArticleSources(base)
+	}
+	content, dropped, err := RenderThemeArticle(base, theme, input.Texts, DistillTierDraft)
 	if err != nil {
 		return nil, ReviewQueueArticle{}, err
 	}
@@ -1342,6 +1358,9 @@ func (e *gitEnv) createPR(ctx context.Context, theme Theme, branch string, artic
 		return 0, err
 	}
 	defer func() { _ = os.Remove(bodyPath) }()
+	if err := e.ensureLabels(ctx, LabelHumanGate, LabelDeweyDistill); err != nil {
+		return 0, err
+	}
 	args := []string{
 		"pr", "create",
 		"--title", "dewey-distill: " + theme.Name,
@@ -1352,6 +1371,14 @@ func (e *gitEnv) createPR(ctx context.Context, theme Theme, branch string, artic
 	if e.baseBranch != "" && e.baseBranch != "HEAD" {
 		args = append(args, "--base", e.baseBranch)
 	}
+	// The branch was pushed by explicit refspec with no upstream, so gh
+	// cannot infer the head; name it. Owner-qualified, it also resolves
+	// when the push remote is a fork of the PR's repository (#295).
+	head := branch
+	if owner := e.remoteOwner(ctx); owner != "" {
+		head = owner + ":" + branch
+	}
+	args = append(args, "--head", head)
 	stdout, err := e.runGh(ctx, "pr create", args...)
 	if err != nil {
 		return 0, err
@@ -1369,10 +1396,86 @@ func (e *gitEnv) editPRBody(ctx context.Context, number int, article ReviewQueue
 	defer func() { _ = os.Remove(bodyPath) }()
 	args := []string{"pr", "edit", strconv.Itoa(number), "--body-file", bodyPath}
 	if needsHuman {
+		if err := e.ensureLabels(ctx, LabelNeedsHumanResolution); err != nil {
+			return err
+		}
 		args = append(args, "--add-label", LabelNeedsHumanResolution)
 	}
 	_, err = e.runGh(ctx, "pr edit", args...)
 	return err
+}
+
+// distillLabels describes the labels the run puts on its PRs, for
+// creating them where they do not exist yet.
+var distillLabels = map[string][2]string{
+	LabelHumanGate:            {"b60205", "Hands-off for tooling: a human reviews and merges"},
+	LabelDeweyDistill:         {"5319e7", "Dewey distill: rolling draft compilation PR"},
+	LabelNeedsHumanResolution: {"d93f0b", "Dewey distill: a rebase or regeneration needs a human"},
+}
+
+// ensureLabels makes sure the PR's repository has each label before a
+// PR is created or labeled with it: gh pr create fails outright on an
+// unknown label (#295). A label that already exists is fine; any other
+// failure is returned. Each label is checked once per run.
+func (e *gitEnv) ensureLabels(ctx context.Context, labels ...string) error {
+	if e.labelsEnsured == nil {
+		e.labelsEnsured = make(map[string]bool)
+	}
+	for _, label := range labels {
+		if e.labelsEnsured[label] {
+			continue
+		}
+		meta := distillLabels[label]
+		_, stderr, code, err := e.gh.Run(ctx, e.dir, []string{"label", "create", label, "--color", meta[0], "--description", meta[1]})
+		if err != nil {
+			return fmt.Errorf("distill rolling pr: gh label create %s: %w", label, err)
+		}
+		if code != 0 && !strings.Contains(strings.ToLower(stderr), "already exists") {
+			return &ghError{operation: "label create " + label, stderr: strings.TrimSpace(stderr), code: code}
+		}
+		e.labelsEnsured[label] = true
+	}
+	return nil
+}
+
+// remoteOwner returns the GitHub owner of the push remote's URL
+// (git@host:owner/repo.git, ssh://git@host/owner/repo, or
+// https://host/owner/repo), resolved once per run; "" when it cannot be
+// read.
+func (e *gitEnv) remoteOwner(ctx context.Context) string {
+	if e.headOwner != nil {
+		return *e.headOwner
+	}
+	owner := ""
+	if out, err := e.runGit(ctx, "remote", "get-url", e.remote); err == nil {
+		owner = ownerFromRemoteURL(strings.TrimSpace(out))
+	}
+	e.headOwner = &owner
+	return owner
+}
+
+// ownerFromRemoteURL extracts the owner segment from a git remote URL;
+// "" for local paths and anything without owner/repo.
+func ownerFromRemoteURL(u string) string {
+	var path string
+	switch {
+	case strings.Contains(u, "://"):
+		rest := u[strings.Index(u, "://")+3:]
+		i := strings.IndexByte(rest, '/')
+		if i < 0 {
+			return ""
+		}
+		path = rest[i+1:]
+	case strings.Contains(u, ":") && !strings.HasPrefix(u, "/"):
+		path = u[strings.Index(u, ":")+1:]
+	default:
+		return ""
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	return parts[0]
 }
 
 // writeBodyFile writes a PR body to a private temp file (gh reads bodies
@@ -1533,35 +1636,9 @@ func RenderDraftArticle(theme Theme, texts map[string]string, tier string) (stri
 	if err := GuardDistillTier(tier); err != nil {
 		return "", nil, err
 	}
-	var dropped []string
-	var sections []string
-	var cited []string
-	for _, member := range theme.Members {
-		text, ok := texts[member]
-		if !ok {
-			dropped = append(dropped, member)
-			continue
-		}
-		scanned, err := sanitize.Scan(sanitize.ScanInput{
-			Content:    text,
-			SourceID:   "dewey-distill",
-			DocumentID: distillLearningsPrefix + member + ".md",
-			SourceType: "disk",
-		}, sanitize.ScanConfig{Mode: sanitize.ModeStrict})
-		if err != nil {
-			return "", nil, fmt.Errorf("distill rolling pr: sanitize %s: %w", member, err)
-		}
-		if sanitize.HasBlockingFindings(scanned.Findings) {
-			dropped = append(dropped, member)
-			continue
-		}
-		body := stripUnsafeLearningContent(bodyAfterFrontmatter(text))
-		if body == "" {
-			dropped = append(dropped, member)
-			continue
-		}
-		sections = append(sections, "## "+member+"\n\n"+body)
-		cited = append(cited, member)
+	sections, cited, dropped, err := renderMemberSections(theme.Members, texts)
+	if err != nil {
+		return "", nil, err
 	}
 	if len(sections) == 0 {
 		return "", dropped, nil
@@ -1581,6 +1658,159 @@ func RenderDraftArticle(theme Theme, texts map[string]string, tier string) (stri
 		sb.WriteString("\n\n")
 	}
 	return sb.String(), dropped, nil
+}
+
+// renderMemberSections renders each member's "## <id>" section through
+// the sanitization gate (see RenderDraftArticle), returning the
+// sections, the identities they cite, and the dropped identities.
+func renderMemberSections(members []string, texts map[string]string) (sections, cited, dropped []string, err error) {
+	for _, member := range members {
+		text, ok := texts[member]
+		if !ok {
+			dropped = append(dropped, member)
+			continue
+		}
+		scanned, err := sanitize.Scan(sanitize.ScanInput{
+			Content:    text,
+			SourceID:   "dewey-distill",
+			DocumentID: distillLearningsPrefix + member + ".md",
+			SourceType: "disk",
+		}, sanitize.ScanConfig{Mode: sanitize.ModeStrict})
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("distill rolling pr: sanitize %s: %w", member, err)
+		}
+		if sanitize.HasBlockingFindings(scanned.Findings) {
+			dropped = append(dropped, member)
+			continue
+		}
+		body := stripUnsafeLearningContent(bodyAfterFrontmatter(text))
+		if body == "" {
+			dropped = append(dropped, member)
+			continue
+		}
+		sections = append(sections, "## "+member+"\n\n"+body)
+		cited = append(cited, member)
+	}
+	return sections, cited, dropped, nil
+}
+
+// RenderThemeArticle renders a theme onto the article it joins (#295).
+// With no base (a new theme, or an article not yet on the branch) it is
+// RenderDraftArticle. Otherwise the base is kept: its body stays as is,
+// and only members it does not already cite are appended as sections,
+// their identities added to its sources. Its other frontmatter keys
+// stay, and tier is set to draft — the added material is unreviewed, and
+// the PR's human merge is the promotion. A base already citing every
+// member is returned unchanged, so a re-run makes no commit. The result
+// must cite everything the base cited; a render that would drop a
+// citation is refused, never written.
+func RenderThemeArticle(base string, theme Theme, texts map[string]string, tier string) (string, []string, error) {
+	if strings.TrimSpace(base) == "" {
+		return RenderDraftArticle(theme, texts, tier)
+	}
+	if err := GuardDistillTier(tier); err != nil {
+		return "", nil, err
+	}
+	baseCited := parseArticleSources(base)
+	already := make(map[string]bool, len(baseCited))
+	for _, id := range baseCited {
+		already[id] = true
+	}
+	var fresh []string
+	for _, m := range theme.Members {
+		if !already[m] {
+			fresh = append(fresh, m)
+		}
+	}
+	sections, cited, dropped, err := renderMemberSections(fresh, texts)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(sections) == 0 {
+		return base, dropped, nil
+	}
+	sources := append(append([]string(nil), baseCited...), cited...)
+	front, body, ok := splitFrontmatter(base)
+	if !ok {
+		// No frontmatter: the whole base is body; give it one.
+		front, body = "topic: "+theme.Name, base
+	}
+	front = setFrontmatterLine(front, "tier", "tier: "+tier)
+	front = setFrontmatterLine(front, "sources", renderSourcesBlock(sources))
+	var sb strings.Builder
+	sb.WriteString("---\n")
+	sb.WriteString(front)
+	sb.WriteString("\n---\n\n")
+	sb.WriteString(strings.TrimRight(body, "\n"))
+	sb.WriteString("\n\n")
+	for _, s := range sections {
+		sb.WriteString(s)
+		sb.WriteString("\n\n")
+	}
+	out := sb.String()
+	got := make(map[string]bool)
+	for _, id := range parseArticleSources(out) {
+		got[id] = true
+	}
+	for _, id := range baseCited {
+		if !got[id] {
+			return "", nil, fmt.Errorf("distill rolling pr: render of %s would drop cited source %s; refusing to rewrite the article", theme.Name, id)
+		}
+	}
+	return out, dropped, nil
+}
+
+// splitFrontmatter splits a markdown document into its YAML frontmatter
+// (without the fences) and its body, reporting false when the document
+// has no terminated frontmatter.
+func splitFrontmatter(content string) (front, body string, ok bool) {
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+	if !strings.HasPrefix(content, "---\n") {
+		return "", content, false
+	}
+	end := strings.Index(content[4:], "\n---")
+	if end < 0 {
+		return "", content, false
+	}
+	front = content[4 : 4+end]
+	rest := content[4+end+4:]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[nl+1:]
+	} else {
+		rest = ""
+	}
+	return front, strings.TrimLeft(rest, "\n"), true
+}
+
+// setFrontmatterLine replaces a top-level key — its line and any
+// indented or block-sequence lines under it — with replacement, or
+// appends replacement when the key is absent.
+func setFrontmatterLine(front, key, replacement string) string {
+	lines := strings.Split(front, "\n")
+	prefix := key + ":"
+	for i, l := range lines {
+		if !strings.HasPrefix(l, prefix) {
+			continue
+		}
+		j := i + 1
+		for j < len(lines) && (strings.HasPrefix(lines[j], " ") || strings.HasPrefix(lines[j], "\t") || strings.HasPrefix(lines[j], "-")) {
+			j++
+		}
+		out := append(append(append([]string(nil), lines[:i]...), replacement), lines[j:]...)
+		return strings.Join(out, "\n")
+	}
+	return strings.TrimRight(front, "\n") + "\n" + replacement
+}
+
+// renderSourcesBlock renders a sources list as a YAML block sequence.
+func renderSourcesBlock(sources []string) string {
+	var sb strings.Builder
+	sb.WriteString("sources:")
+	for _, id := range sources {
+		sb.WriteString("\n  - ")
+		sb.WriteString(id)
+	}
+	return sb.String()
 }
 
 // RenderSupersededLearning applies learning hygiene to one learning

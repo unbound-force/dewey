@@ -245,29 +245,56 @@ const NoOpReasonSupervisorUnavailable = "supervisor command profile unavailable"
 // version. Consumers that evolve the record shape bump this constant and
 // branch on the written value; historical files keep the version they
 // were written with, so the append-only history stays interpretable.
-const distillRunRecordSchema = 1
+// Version 2 added run_id, status, themes_completed, and error: a real
+// run's artifact is written before its first theme and rewritten after
+// each, so a cancelled run still records what it finished.
+const distillRunRecordSchema = 2
+
+// Run artifact status values (schema 2). No-op records carry none.
+const (
+	// DistillRunRunning marks a run whose artifact was written before
+	// its themes finished; a run left in this state was killed before
+	// it could close its artifact.
+	DistillRunRunning = "running"
+	// DistillRunComplete marks a run that processed every theme.
+	DistillRunComplete = "complete"
+	// DistillRunIncomplete marks a run that stopped early — cancelled
+	// (an MCP timeout) or failed; ThemesCompleted lists what finished.
+	DistillRunIncomplete = "incomplete"
+)
 
 // DistillRunRecord is the durable run artifact written to
 // .uf/dewey/distill-runs/<YYYYMMDD-HHMMSS>.json (FR-021). On no-op paths
 // — no PR, no comment — this artifact is the run's sole audit surface, so
 // every distill run writes exactly one.
 type DistillRunRecord struct {
-	// Schema is the record's JSON schema version (1 today) so future
+	// Schema is the record's JSON schema version (2 today) so future
 	// field changes remain distinguishable across the append-only
 	// history.
 	Schema int `json:"schema"`
 	// RunAt is the run's start time (UTC).
 	RunAt time.Time `json:"run_at"`
+	// RunID is the scope tool's run_id the run read its themes from;
+	// empty for no-op records and for runs given themes directly.
+	RunID string `json:"run_id,omitempty"`
+	// Status is DistillRunRunning, DistillRunComplete, or
+	// DistillRunIncomplete on rolling_pr runs; empty on no-op records.
+	Status string `json:"status,omitempty"`
 	// ScopeSize is len(in_scope) at scope computation time.
 	ScopeSize int `json:"scope_size"`
 	// Themes lists the theme names the run grouped, sorted.
 	Themes []string `json:"themes"`
+	// ThemesCompleted lists the themes the run finished, sorted; on an
+	// incomplete run it is the part of Themes that got done.
+	ThemesCompleted []string `json:"themes_completed,omitempty"`
 	// PRsTouched lists the rolling PR branches the run created or
 	// updated, sorted.
 	PRsTouched []string `json:"prs_touched"`
 	// NoOpReason carries the FR-021 reason on no-op runs; empty on runs
 	// that opened or updated PRs.
 	NoOpReason string `json:"no_op_reason,omitempty"`
+	// Error is the failure that stopped an incomplete run.
+	Error string `json:"error,omitempty"`
 }
 
 // WriteDistillRunArtifact writes record to the vault's distill-runs
@@ -307,6 +334,22 @@ func WriteDistillRunArtifact(vaultDir string, record DistillRunRecord) (string, 
 		}
 		return path, nil
 	}
+}
+
+// RewriteDistillRunArtifact replaces the artifact at path — one
+// WriteDistillRunArtifact created — with record, atomically, so a
+// reader (or a process killed mid-write) never leaves a torn file. The
+// running rolling_pr run uses it to keep its artifact current theme by
+// theme.
+func RewriteDistillRunArtifact(path string, record DistillRunRecord) error {
+	data, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return fmt.Errorf("distill run artifact: marshal: %w", err)
+	}
+	if err := writeFileAtomic(path, append(data, '\n'), 0o644); err != nil {
+		return fmt.Errorf("distill run artifact: %w", err)
+	}
+	return nil
 }
 
 // RecordNoOpDistillRun writes the FR-021 no-op artifact for an empty
@@ -511,6 +554,11 @@ type RollingPRInput struct {
 	// RollingPRWouldUpdate). A dry run records no durable run artifact:
 	// the preview result is the run's entire output.
 	DryRun bool
+	// OnThemeDone, when non-nil, is called after each theme a real run
+	// finishes, in processing order, before the next theme starts — the
+	// hook that lets the caller record progress a later cancellation
+	// would otherwise lose. Dry runs never call it.
+	OnThemeDone func(RollingPRResult)
 }
 
 // gitEnv bundles one run's resolved options so every helper shares the
@@ -627,11 +675,17 @@ func ManageRollingPRs(ctx context.Context, opts RollingPROptions, input RollingP
 
 	var results []RollingPRResult
 	for _, theme := range themes {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("distill rolling pr: stopped before theme %q: %w", theme.Name, err)
+		}
 		result, err := env.manageOneTheme(ctx, theme, branches[theme.Name], openByBranch, input)
 		if err != nil {
 			return nil, err
 		}
 		results = append(results, result)
+		if input.OnThemeDone != nil {
+			input.OnThemeDone(result)
+		}
 	}
 	return results, nil
 }

@@ -101,6 +101,10 @@ type distillScopeResult struct {
 	// Warnings lists the distill-policy warnings (over-limit,
 	// unparseable, unknown keys) the load surfaced.
 	Warnings []string `json:"warnings,omitempty"`
+	// RunID names the run state file recording this scope (non-empty
+	// scopes only). Pass it to group_learners and then rolling_pr
+	// instead of copying identities or themes between calls.
+	RunID string `json:"run_id,omitempty"`
 }
 
 // Scope implements the `scope` MCP tool: compute the unattended distill
@@ -125,24 +129,9 @@ func (d *Distill) Scope(ctx context.Context, _ *mcp.CallToolRequest, input Disti
 			return errorResult(fmt.Sprintf("scope: backlog_from must be YYYY-MM-DD, got %q: %v", input.BacklogFrom, err)), nil, nil
 		}
 	}
-	// The policy file is vault-rooted, never CWD-rooted
-	// (contracts/scope.md Policy Exclusions: repository root resolved
-	// via the configured vault path; CWD never used). A missing file
-	// means no exclusions — LoadDistillPolicy's documented default.
-	policyPath := filepath.Join(d.vaultPath, ".uf", "dewey", "distill-policy.yaml")
-	policy, warnings := LoadDistillPolicy(policyPath)
-	scope, err := ComputeScope(ctx, d.vaultPath, StoreLearningPageNames(d.store), policy)
+	scope, warnings, err := d.computeScope(ctx, input.BacklogFrom)
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
-	}
-	if input.BacklogFrom != "" {
-		// The window bound is the only caller input, and it is a
-		// pure narrowing of the deterministic set: FilterScopeBy-
-		// BacklogDate keeps sorted order and provenance, drops only
-		// identities created after the cutoff date, and lets
-		// legacy no-timestamp identities pass.
-		from, _ := time.Parse("2006-01-02", input.BacklogFrom)
-		scope = FilterScopeByBacklogDate(scope, from)
 	}
 	result := distillScopeResult{Scope: scope, Warnings: warnings}
 	if scope.Empty {
@@ -157,6 +146,15 @@ func (d *Distill) Scope(ctx context.Context, _ *mcp.CallToolRequest, input Disti
 		result.NoOp = true
 		result.NoOpReason = NoOpReasonEmptyScope
 		result.Artifact = artifact
+	} else {
+		// A non-empty scope is recorded as a run the later stages
+		// read by run_id, so the in-scope identities never have to
+		// pass back through the agent.
+		runID, err := d.recordScopeRun(ctx, scope, input.BacklogFrom)
+		if err != nil {
+			return errorResult(fmt.Sprintf("scope: record run: %v", err)), nil, nil
+		}
+		result.RunID = runID
 	}
 	res, err := jsonTextResult(result)
 	if err != nil {
@@ -165,21 +163,92 @@ func (d *Distill) Scope(ctx context.Context, _ *mcp.CallToolRequest, input Disti
 	return res, nil, nil
 }
 
-// --- group_learners (contracts/grouping.md) ---
-
-// DistillGroupInput is the group_learners tool's input: the scope
-// result's in_scope identities. Learning texts, supersession edges, and
-// existing compiled articles are re-derived server-side from the vault
-// (CollectGroupInput) — the agent never carries file contents, keeping
-// the tool boundary write-free and the payloads small.
-type DistillGroupInput struct {
-	// InScope lists the identities to group, as returned by the scope
-	// tool's in_scope field.
-	InScope []string `json:"in_scope"`
+// computeScope runs the deterministic scope computation with the
+// optional backlog bound — the scope tool's core, shared with the
+// staleness check that later stages run against a recorded run.
+func (d *Distill) computeScope(ctx context.Context, backlogFrom string) (ScopeSet, []string, error) {
+	// The policy file is vault-rooted, never CWD-rooted
+	// (contracts/scope.md Policy Exclusions: repository root resolved
+	// via the configured vault path; CWD never used). A missing file
+	// means no exclusions — LoadDistillPolicy's documented default.
+	policyPath := filepath.Join(d.vaultPath, ".uf", "dewey", "distill-policy.yaml")
+	policy, warnings := LoadDistillPolicy(policyPath)
+	scope, err := ComputeScope(ctx, d.vaultPath, StoreLearningPageNames(d.store), policy)
+	if err != nil {
+		return ScopeSet{}, nil, err
+	}
+	if backlogFrom != "" {
+		// The window bound is the only caller input, and it is a
+		// pure narrowing of the deterministic set: FilterScopeBy-
+		// BacklogDate keeps sorted order and provenance, drops only
+		// identities created after the cutoff date, and lets
+		// legacy no-timestamp identities pass. The caller validated
+		// the date.
+		from, err := time.Parse("2006-01-02", backlogFrom)
+		if err != nil {
+			return ScopeSet{}, nil, fmt.Errorf("scope: backlog_from must be YYYY-MM-DD, got %q: %w", backlogFrom, err)
+		}
+		scope = FilterScopeByBacklogDate(scope, from)
+	}
+	return scope, warnings, nil
 }
 
-// distillGroupResult is the group_learners tool's result: the themes
-// and the grouping mode.
+// recordScopeRun saves a new run state file for scope and returns its
+// run_id.
+func (d *Distill) recordScopeRun(ctx context.Context, scope ScopeSet, backlogFrom string) (string, error) {
+	now := time.Now().UTC()
+	runID, err := newRunID(now)
+	if err != nil {
+		return "", err
+	}
+	state := distillRunState{
+		Schema:      distillRunStateSchema,
+		RunID:       runID,
+		CreatedAt:   now,
+		VaultHead:   vaultHead(ctx, d.gitRunner, d.vaultPath),
+		BacklogFrom: backlogFrom,
+		Provenance:  scope.Provenance,
+		ScopeDigest: scopeDigest(scope.InScope),
+		InScope:     append([]string(nil), scope.InScope...),
+	}
+	if err := saveDistillRunState(d.vaultPath, state); err != nil {
+		return "", err
+	}
+	return runID, nil
+}
+
+// loadFreshRun loads runID's state and refuses it when stale.
+func (d *Distill) loadFreshRun(ctx context.Context, runID string) (distillRunState, error) {
+	state, err := loadDistillRunState(d.vaultPath, runID)
+	if err != nil {
+		return distillRunState{}, err
+	}
+	if err := d.checkRunFresh(ctx, state); err != nil {
+		return distillRunState{}, err
+	}
+	return state, nil
+}
+
+// --- group_learners (contracts/grouping.md) ---
+
+// DistillGroupInput is the group_learners tool's input. Pass RunID —
+// the scope tool's run_id — and the tool reads the in-scope identities
+// from the run and records its themes back to it. Learning texts,
+// supersession edges, and existing compiled articles are re-derived
+// server-side from the vault (CollectGroupInput) — the agent never
+// carries file contents or identity lists.
+type DistillGroupInput struct {
+	// RunID is the scope tool's run_id.
+	RunID string `json:"run_id,omitempty"`
+	// InScope is the deprecated pre-run_id input: the identities to
+	// group, copied from the scope result. Accepted for one release
+	// alongside run_id (never together with it); the result then
+	// carries the full themes as before.
+	InScope []string `json:"in_scope,omitempty"`
+}
+
+// distillGroupResult is the group_learners tool's legacy (in_scope)
+// result: the full themes and the grouping mode.
 type distillGroupResult struct {
 	// Themes is the grouping output — one rolling PR per theme, sorted
 	// by name.
@@ -194,27 +263,78 @@ type distillGroupResult struct {
 	Grouping DistillGroupingConfig `json:"grouping"`
 }
 
+// distillGroupSummary is the group_learners tool's run_id result: a
+// compact summary of the themes recorded in the run. Members and
+// decisions stay in the run file; rolling_pr reads them from there.
+type distillGroupSummary struct {
+	// RunID echoes the run the themes were recorded to.
+	RunID string `json:"run_id"`
+	// ScopeSize is the number of in-scope identities grouped.
+	ScopeSize int `json:"scope_size"`
+	// Grouped is the number of identities the themes hold; it equals
+	// ScopeSize, since grouping partitions the scope.
+	Grouped int `json:"grouped"`
+	// EmbeddingsAvailable reports whether the embedding assignments ran.
+	EmbeddingsAvailable bool `json:"embeddings_available"`
+	// DecisionMix counts every theme's decisions by source.
+	DecisionMix map[string]int `json:"decision_mix"`
+	// Themes summarizes each theme, sorted by name.
+	Themes []distillThemeSummary `json:"themes"`
+}
+
+// distillThemeSummary is one theme in distillGroupSummary.
+type distillThemeSummary struct {
+	// Name is the theme's name.
+	Name string `json:"name"`
+	// ExistingArticle is the compiled article the theme adds to, if any.
+	ExistingArticle string `json:"existing_article,omitempty"`
+	// Members is the theme's member count.
+	Members int `json:"members"`
+	// Supersessions is the theme's supersession link count.
+	Supersessions int `json:"supersessions,omitempty"`
+	// DecisionMix counts the theme's decisions by source.
+	DecisionMix map[string]int `json:"decision_mix"`
+}
+
 // GroupLearners implements the `group_learners` MCP tool: merge the
 // in-scope identities into must-colocate supersession components, then
 // assign each to its closest compiled article by embedding cosine
 // (tag-centroid fallback when embeddings are unavailable), with a
 // deterministic tie-breaker — never a question (FR-006). Every
-// assignment carries its source and confidence (FR-010). An empty
-// in_scope is a caller error: the scope tool exits no-op before
-// grouping, so reaching this tool with nothing to group means the
-// pipeline was driven out of order.
+// assignment carries its source and confidence (FR-010).
+//
+// With run_id the identities come from the run file, a stale run is
+// refused, the themes are recorded back to the run, and the result is
+// a compact summary. The deprecated in_scope input keeps its old
+// behavior for one release. An empty scope is a caller error either
+// way: the scope tool exits no-op before grouping (and records no run),
+// so reaching this tool with nothing to group means the pipeline was
+// driven out of order.
 func (d *Distill) GroupLearners(ctx context.Context, _ *mcp.CallToolRequest, input DistillGroupInput) (*mcp.CallToolResult, any, error) {
 	if d.vaultPath == "" {
 		return errorResult("group_learners: vault path is not configured"), nil, nil
 	}
-	if len(input.InScope) == 0 {
-		return errorResult("group_learners: in_scope is empty — the scope tool exits no-op before grouping; an empty scope has no themes to group"), nil, nil
+	if input.RunID != "" && len(input.InScope) > 0 {
+		return errorResult("group_learners: pass run_id or in_scope, not both — run_id is the supported input; in_scope is deprecated"), nil, nil
+	}
+	var state distillRunState
+	inScope := input.InScope
+	if input.RunID != "" {
+		var err error
+		state, err = d.loadFreshRun(ctx, input.RunID)
+		if err != nil {
+			return errorResult("group_learners: " + err.Error()), nil, nil
+		}
+		inScope = state.InScope
+	}
+	if len(inScope) == 0 {
+		return errorResult("group_learners: run_id is required (in_scope is empty) — the scope tool exits no-op before grouping; an empty scope has no themes to group"), nil, nil
 	}
 	// CollectGroupInput re-derives texts, edges, and articles from the
 	// vault at the resolved ref. Only the in-scope identities feed the
 	// ScopeSet here — the grouping contract consumes nothing else from
 	// the scope result.
-	groupInput, err := CollectGroupInput(ctx, d.vaultPath, ScopeSet{InScope: sortedIdentities(setOf(input.InScope))})
+	groupInput, err := CollectGroupInput(ctx, d.vaultPath, ScopeSet{InScope: sortedIdentities(setOf(inScope))})
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
@@ -222,29 +342,79 @@ func (d *Distill) GroupLearners(ctx context.Context, _ *mcp.CallToolRequest, inp
 	opts := GroupOptions{Embedder: d.embedder}
 	grouping.apply(&opts)
 	themes := GroupLearners(ctx, groupInput, opts)
-	payload := distillGroupResult{
-		Themes:              themes,
-		EmbeddingsAvailable: d.embedder != nil,
-		Grouping:            grouping,
+	if input.RunID == "" {
+		payload := distillGroupResult{
+			Themes:              themes,
+			EmbeddingsAvailable: d.embedder != nil,
+			Grouping:            grouping,
+		}
+		res, err := jsonTextResult(payload)
+		if err != nil {
+			return nil, nil, fmt.Errorf("group_learners: %w", err)
+		}
+		return res, nil, nil
 	}
-	res, err := jsonTextResult(payload)
+	state.Grouping = &distillRunGrouping{
+		GroupedAt:           time.Now().UTC(),
+		EmbeddingsAvailable: d.embedder != nil,
+		Themes:              themes,
+	}
+	if err := saveDistillRunState(d.vaultPath, state); err != nil {
+		return errorResult(fmt.Sprintf("group_learners: record themes to run %s: %v", state.RunID, err)), nil, nil
+	}
+	res, err := jsonTextResult(summarizeGrouping(state))
 	if err != nil {
 		return nil, nil, fmt.Errorf("group_learners: %w", err)
 	}
 	return res, nil, nil
 }
 
+// summarizeGrouping builds the compact group_learners result for a run
+// whose grouping is recorded.
+func summarizeGrouping(state distillRunState) distillGroupSummary {
+	summary := distillGroupSummary{
+		RunID:               state.RunID,
+		ScopeSize:           len(state.InScope),
+		EmbeddingsAvailable: state.Grouping.EmbeddingsAvailable,
+		DecisionMix:         make(map[string]int),
+		Themes:              make([]distillThemeSummary, 0, len(state.Grouping.Themes)),
+	}
+	for _, t := range state.Grouping.Themes {
+		ts := distillThemeSummary{
+			Name:            t.Name,
+			ExistingArticle: t.ExistingArticle,
+			Members:         len(t.Members),
+			Supersessions:   len(t.Supersessions),
+			DecisionMix:     make(map[string]int),
+		}
+		for _, dec := range t.Decisions {
+			ts.DecisionMix[dec.Source]++
+			summary.DecisionMix[dec.Source]++
+		}
+		summary.Grouped += len(t.Members)
+		summary.Themes = append(summary.Themes, ts)
+	}
+	sort.Slice(summary.Themes, func(i, j int) bool { return summary.Themes[i].Name < summary.Themes[j].Name })
+	return summary
+}
+
 // --- rolling_pr (contracts/rolling-pr.md) ---
 
-// DistillRollingPRInput is the rolling_pr tool's input: the grouping
-// output plus the lint findings for the review queue body. The
-// in-scope identities come from the themes' members — grouping
-// partitions the scope, so the union of members is exactly the scope —
-// and the learning texts are re-derived server-side from the vault,
-// keeping the agent's payload free of file contents.
+// DistillRollingPRInput is the rolling_pr tool's input. Pass RunID —
+// the run group_learners recorded its themes to — plus the optional
+// lint findings and dry_run flag. The in-scope identities come from the
+// themes' members — grouping partitions the scope, so the union of
+// members is exactly the scope — and the learning texts are re-derived
+// server-side from the vault, keeping the agent's payload free of
+// identity lists and file contents.
 type DistillRollingPRInput struct {
-	// Themes is the group_learners output — one rolling PR per theme.
-	Themes []Theme `json:"themes"`
+	// RunID is the scope tool's run_id, after group_learners recorded
+	// its themes to it.
+	RunID string `json:"run_id,omitempty"`
+	// Themes is the deprecated pre-run_id input: the group_learners
+	// output copied into the call. Accepted for one release alongside
+	// run_id (never together with it).
+	Themes []Theme `json:"themes,omitempty"`
 	// Lint optionally maps theme name → lint finding lines for the
 	// review queue body (#147 anchor_drift / embedding_gap).
 	Lint map[string][]string `json:"lint,omitempty"`
@@ -276,19 +446,38 @@ type distillRollingPRResult struct {
 // (regeneration guard), and records the durable run artifact server-side
 // (the agent cannot write files). Git and gh runners default to the
 // production exec runners; the base pins the vault's HEAD at run start.
+//
+// A real run writes its artifact before the first theme and rewrites it
+// after each theme, so a run that is cancelled (an MCP timeout) or
+// fails part-way still records the themes it finished, with status
+// incomplete.
 func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input DistillRollingPRInput) (*mcp.CallToolResult, any, error) {
 	if d.vaultPath == "" {
 		return errorResult("rolling_pr: vault path is not configured"), nil, nil
 	}
-	if len(input.Themes) == 0 {
-		return errorResult("rolling_pr: no themes — the group_learners tool produces the themes this pipeline stage consumes; an empty grouping has no PRs to roll"), nil, nil
+	if input.RunID != "" && len(input.Themes) > 0 {
+		return errorResult("rolling_pr: pass run_id or themes, not both — run_id is the supported input; themes is deprecated"), nil, nil
+	}
+	themes := input.Themes
+	if input.RunID != "" {
+		state, err := d.loadFreshRun(ctx, input.RunID)
+		if err != nil {
+			return errorResult("rolling_pr: " + err.Error()), nil, nil
+		}
+		if state.Grouping == nil {
+			return errorResult(fmt.Sprintf("rolling_pr: run %s has no themes yet — call group_learners with this run_id first", state.RunID)), nil, nil
+		}
+		themes = state.Grouping.Themes
+	}
+	if len(themes) == 0 {
+		return errorResult("rolling_pr: no themes — pass the run_id group_learners recorded its themes to; an empty grouping has no PRs to roll"), nil, nil
 	}
 	// Grouping partitions the scope, so the themes' members are exactly
 	// the in-scope identities. Texts are re-derived at the resolved ref
 	// — the same source scope and grouping read — rather than carried
 	// through the agent payload (the working tree is clean on every
 	// path that reaches here, so ref and working tree agree).
-	identities := themeMemberIdentities(input.Themes)
+	identities := themeMemberIdentities(themes)
 	groupInput, err := CollectGroupInput(ctx, d.vaultPath, ScopeSet{InScope: identities})
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
@@ -296,37 +485,46 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 	// The run options default to the production runners; injected
 	// seams (tests) forward through unchanged.
 	opts := RollingPROptions{VaultDir: d.vaultPath, GitRunner: d.gitRunner, GhRunner: d.ghRunner}
-	results, err := ManageRollingPRs(ctx, opts, RollingPRInput{
-		Themes: input.Themes,
+	prInput := RollingPRInput{
+		Themes: themes,
 		Texts:  groupInput.Texts,
 		Lint:   input.Lint,
 		DryRun: input.DryRun,
-	})
-	if err != nil {
-		return errorResult(err.Error()), nil, nil
 	}
 	// A dry run records no artifact: the preview result is the run's
 	// entire output (contracts/rolling-pr.md), and a preview must not
 	// append to the audit history that describes real runs.
 	if input.DryRun {
-		payload := distillRollingPRResult{Results: results, Artifact: ""}
-		res, err := jsonTextResult(payload)
+		results, err := ManageRollingPRs(ctx, opts, prInput)
 		if err != nil {
-			return nil, nil, fmt.Errorf("rolling_pr: %w", err)
+			return errorResult(err.Error()), nil, nil
 		}
-		return res, nil, nil
+		return rollingPRResult(results, "")
 	}
 	// The run artifact is the audit surface for what the run touched
 	// (FR-021): every theme grouped, every PR created or updated, and
-	// the scope size the themes partition. Conflict and untouched
-	// themes appear in Themes but never in PRsTouched — they pushed
-	// nothing.
-	artifact, err := WriteDistillRunArtifact(d.vaultPath, distillRunRecord(input.Themes, results))
+	// the scope size the themes partition. It is written before the
+	// first theme and rewritten after each one, so a cancelled call
+	// still leaves the themes it finished on record.
+	rec := newDistillRunRecorder(d.vaultPath, input.RunID, themes)
+	artifact, err := rec.start()
 	if err != nil {
 		return errorResult(fmt.Sprintf("rolling_pr: record run artifact: %v", err)), nil, nil
 	}
-	payload := distillRollingPRResult{Results: results, Artifact: artifact}
-	res, err := jsonTextResult(payload)
+	prInput.OnThemeDone = rec.themeDone
+	results, runErr := ManageRollingPRs(ctx, opts, prInput)
+	if err := rec.finish(runErr); err != nil {
+		return errorResult(fmt.Sprintf("rolling_pr: record run artifact %s: %v", artifact, err)), nil, nil
+	}
+	if runErr != nil {
+		return errorResult(fmt.Sprintf("%v (run artifact %s records the %d theme(s) finished before the failure)", runErr, artifact, rec.completed())), nil, nil
+	}
+	return rollingPRResult(results, artifact)
+}
+
+// rollingPRResult renders the rolling_pr tool result.
+func rollingPRResult(results []RollingPRResult, artifact string) (*mcp.CallToolResult, any, error) {
+	res, err := jsonTextResult(distillRollingPRResult{Results: results, Artifact: artifact})
 	if err != nil {
 		return nil, nil, fmt.Errorf("rolling_pr: %w", err)
 	}
@@ -345,10 +543,23 @@ func themeMemberIdentities(themes []Theme) []string {
 	return sortedIdentities(members)
 }
 
-// distillRunRecord builds the FR-021 run artifact from the pipeline's
-// inputs and outcomes: theme names sorted, touched branches (created or
-// updated states only) sorted, and the scope size the themes partition.
-func distillRunRecord(themes []Theme, results []RollingPRResult) DistillRunRecord {
+// distillRunRecorder keeps one real rolling_pr run's FR-021 artifact
+// current: written with status running before the first theme,
+// rewritten after each finished theme, and closed as complete or
+// incomplete. The artifact therefore survives a cancelled call with the
+// themes the run finished.
+type distillRunRecorder struct {
+	vaultDir string
+	path     string
+	record   DistillRunRecord
+	// writeErr is the first per-theme rewrite failure; finish reports
+	// it if the final rewrite cannot repair the file.
+	writeErr error
+}
+
+// newDistillRunRecorder builds the recorder's initial record:
+// theme names sorted and the scope size the themes partition.
+func newDistillRunRecorder(vaultDir, runID string, themes []Theme) *distillRunRecorder {
 	themeNames := make([]string, 0, len(themes))
 	scopeSize := 0
 	for _, t := range themes {
@@ -356,20 +567,67 @@ func distillRunRecord(themes []Theme, results []RollingPRResult) DistillRunRecor
 		scopeSize += len(t.Members)
 	}
 	sort.Strings(themeNames)
-	touched := make([]string, 0, len(results))
-	for _, r := range results {
-		if r.State == RollingPRCreated || r.State == RollingPRUpdated {
-			touched = append(touched, r.Branch)
+	return &distillRunRecorder{
+		vaultDir: vaultDir,
+		record: DistillRunRecord{
+			Schema:          distillRunRecordSchema,
+			RunAt:           time.Now().UTC(),
+			RunID:           runID,
+			Status:          DistillRunRunning,
+			ScopeSize:       scopeSize,
+			Themes:          themeNames,
+			ThemesCompleted: []string{},
+			PRsTouched:      []string{},
+		},
+	}
+}
+
+// start writes the initial artifact and returns its path.
+func (r *distillRunRecorder) start() (string, error) {
+	path, err := WriteDistillRunArtifact(r.vaultDir, r.record)
+	if err != nil {
+		return "", err
+	}
+	r.path = path
+	return path, nil
+}
+
+// themeDone records one finished theme — touched branches (created or
+// updated states only; conflict and untouched themes pushed nothing)
+// and the completed theme list, both sorted — and rewrites the
+// artifact.
+func (r *distillRunRecorder) themeDone(result RollingPRResult) {
+	r.record.ThemesCompleted = append(r.record.ThemesCompleted, result.Theme)
+	sort.Strings(r.record.ThemesCompleted)
+	if result.State == RollingPRCreated || result.State == RollingPRUpdated {
+		r.record.PRsTouched = append(r.record.PRsTouched, result.Branch)
+		sort.Strings(r.record.PRsTouched)
+	}
+	if err := RewriteDistillRunArtifact(r.path, r.record); err != nil && r.writeErr == nil {
+		r.writeErr = err
+	}
+}
+
+// finish closes the artifact: complete when runErr is nil, otherwise
+// incomplete with the error.
+func (r *distillRunRecorder) finish(runErr error) error {
+	r.record.Status = DistillRunComplete
+	if runErr != nil {
+		r.record.Status = DistillRunIncomplete
+		r.record.Error = runErr.Error()
+	}
+	if err := RewriteDistillRunArtifact(r.path, r.record); err != nil {
+		if r.writeErr != nil {
+			return fmt.Errorf("%w (earlier: %v)", err, r.writeErr)
 		}
+		return err
 	}
-	sort.Strings(touched)
-	return DistillRunRecord{
-		Schema:     distillRunRecordSchema,
-		RunAt:      time.Now().UTC(),
-		ScopeSize:  scopeSize,
-		Themes:     themeNames,
-		PRsTouched: touched,
-	}
+	return nil
+}
+
+// completed returns the number of themes finished so far.
+func (r *distillRunRecorder) completed() int {
+	return len(r.record.ThemesCompleted)
 }
 
 // setOf converts a slice into its set form.

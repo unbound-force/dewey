@@ -1124,7 +1124,11 @@ func (e *gitEnv) writeThemeFiles(theme Theme, input RollingPRInput, skip map[str
 	// The article as checked out (the base's on the create path, the
 	// branch's on the update path): the render keeps it and adds to it.
 	base := ""
-	if raw, err := os.ReadFile(filepath.Join(e.dir, filepath.Clean(articlePath))); err == nil {
+	cleaned := filepath.Clean(articlePath)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
+		return nil, ReviewQueueArticle{}, fmt.Errorf("distill rolling pr: read path escapes vault root: %s", articlePath)
+	}
+	if raw, err := os.ReadFile(filepath.Join(e.dir, cleaned)); err == nil {
 		base = string(raw)
 	} else if !os.IsNotExist(err) {
 		return nil, ReviewQueueArticle{}, fmt.Errorf("distill rolling pr: read %s: %w", articlePath, err)
@@ -1413,12 +1417,19 @@ func (e *gitEnv) editPRBody(ctx context.Context, number int, article ReviewQueue
 	return err
 }
 
-// distillLabels describes the labels the run puts on its PRs, for
-// creating them where they do not exist yet.
-var distillLabels = map[string][2]string{
-	LabelHumanGate:            {"b60205", "Hands-off for tooling: a human reviews and merges"},
-	LabelDeweyDistill:         {"5319e7", "Dewey distill: rolling draft compilation PR"},
-	LabelNeedsHumanResolution: {"d93f0b", "Dewey distill: a rebase or regeneration needs a human"},
+// distillLabelMeta describes the labels the run puts on its PRs, for
+// creating them where they do not exist yet. A lookup function instead
+// of a package-level map keeps the label table immutable (CS-007).
+func distillLabelMeta(label string) ([2]string, bool) {
+	switch label {
+	case LabelHumanGate:
+		return [2]string{"b60205", "Hands-off for tooling: a human reviews and merges"}, true
+	case LabelDeweyDistill:
+		return [2]string{"5319e7", "Dewey distill: rolling draft compilation PR"}, true
+	case LabelNeedsHumanResolution:
+		return [2]string{"d93f0b", "Dewey distill: a rebase or regeneration needs a human"}, true
+	}
+	return [2]string{}, false
 }
 
 // ensureLabels makes sure the PR's repository has each label before a
@@ -1433,7 +1444,10 @@ func (e *gitEnv) ensureLabels(ctx context.Context, labels ...string) error {
 		if e.labelsEnsured[label] {
 			continue
 		}
-		meta := distillLabels[label]
+		meta, ok := distillLabelMeta(label)
+		if !ok {
+			return fmt.Errorf("distill rolling pr: unknown distill label %s", label)
+		}
 		_, stderr, code, err := e.gh.Run(ctx, e.dir, []string{"label", "create", label, "--color", meta[0], "--description", meta[1]})
 		if err != nil {
 			return fmt.Errorf("distill rolling pr: gh label create %s: %w", label, err)
@@ -1467,6 +1481,9 @@ func (e *gitEnv) remoteOwner(ctx context.Context) string {
 func ownerFromRemoteURL(u string) string {
 	var path string
 	switch {
+	case strings.HasPrefix(u, "file://"):
+		// A file:// remote is a local transport, never an owner/repo pair.
+		return ""
 	case strings.Contains(u, "://"):
 		rest := u[strings.Index(u, "://")+3:]
 		i := strings.IndexByte(rest, '/')

@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -145,6 +146,17 @@ func TestRenderThemeArticle(t *testing.T) {
 			t.Error("want the tier guard to refuse validated")
 		}
 	})
+
+	t.Run("render that would drop a cited source is refused", func(t *testing.T) {
+		base := "---\ntier: draft\nsources:\n  - \"auth-1: Flowers: Jay\"\ntopic: auth\n---\n\nBody.\n"
+		got, _, err := RenderThemeArticle(base, distillTestTheme("auth", "x", alice), texts, DistillTierDraft)
+		if err == nil || !strings.Contains(err.Error(), "would drop cited source") {
+			t.Fatalf("want refusal for a render that drops a cited source, got err=%v", err)
+		}
+		if got != "" {
+			t.Errorf("refused render must return no content, got:\n%s", got)
+		}
+	})
 }
 
 func TestOwnerFromRemoteURL(t *testing.T) {
@@ -156,6 +168,7 @@ func TestOwnerFromRemoteURL(t *testing.T) {
 		"/tmp/remote.git":              "",
 		"../remote.git":                "",
 		"https://github.com/onlyowner": "",
+		"file:///tmp/remote.git":       "",
 	}
 	for in, want := range cases {
 		if got := ownerFromRemoteURL(in); got != want {
@@ -176,5 +189,99 @@ func TestEnsureLabels(t *testing.T) {
 	}
 	if want := []string{LabelHumanGate, LabelDeweyDistill}; !reflect.DeepEqual(gh.labelsCreated, want) {
 		t.Errorf("label creates = %v, want each label once: %v", gh.labelsCreated, want)
+	}
+}
+
+func TestEnsureLabels_CreateFailure(t *testing.T) {
+	gh := newFakeGH(t, 1)
+	gh.failLabelCreate = map[string]string{LabelDeweyDistill: "gh: Some HTTP 500"}
+	e := &gitEnv{dir: t.TempDir(), gh: gh}
+	err := e.ensureLabels(context.Background(), LabelDeweyDistill)
+	if err == nil || !strings.Contains(err.Error(), LabelDeweyDistill) {
+		t.Fatalf("want a gh failure naming %s, got err=%v", LabelDeweyDistill, err)
+	}
+}
+
+func TestEnsureLabels_RunError(t *testing.T) {
+	gh := newFakeGH(t, 1)
+	gh.runErr = fmt.Errorf("spawn: gh not found")
+	e := &gitEnv{dir: t.TempDir(), gh: gh}
+	err := e.ensureLabels(context.Background(), LabelHumanGate)
+	if err == nil || !strings.Contains(err.Error(), "gh label create") || !strings.Contains(err.Error(), "spawn") {
+		t.Fatalf("want the wrapped run error, got err=%v", err)
+	}
+}
+
+func TestCreatePRUsesOwnerQualifiedHead(t *testing.T) {
+	const alice = "auth-20260101T000001-alice"
+	texts := map[string]string{alice: rollingFixtureLearning("auth", "Alice's auth learning.")}
+	vault := initRollingPRFixture(t, texts)
+	rollingGit(t, vault, "remote", "set-url", "origin", "https://github.com/someowner/dewey.git")
+	gh := newFakeGH(t, 31)
+	env, err := newGitEnv(RollingPROptions{VaultDir: vault, GhRunner: gh})
+	if err != nil {
+		t.Fatalf("newGitEnv: %v", err)
+	}
+	env.baseBranch = "main"
+	if _, err := env.createPR(context.Background(), distillTestTheme("auth", "", alice), "dewey-distill/auth", ReviewQueueArticle{Title: "auth"}); err != nil {
+		t.Fatalf("createPR: %v", err)
+	}
+	if len(gh.createArgs) != 1 || !hasArgPair(gh.createArgs[0], "--head", "someowner:dewey-distill/auth") {
+		t.Errorf("pr create args = %v, want --head someowner:dewey-distill/auth", gh.createArgs)
+	}
+	labelIdx, createIdx := -1, -1
+	for i, c := range gh.orderedCalls {
+		if labelIdx < 0 && strings.HasPrefix(c, "label create "+LabelHumanGate) {
+			labelIdx = i
+		}
+		if createIdx < 0 && strings.HasPrefix(c, "pr create") {
+			createIdx = i
+		}
+	}
+	if labelIdx < 0 || createIdx < 0 || labelIdx > createIdx {
+		t.Errorf("labels must be ensured before pr create; ordered calls: %v", gh.orderedCalls)
+	}
+}
+
+func TestSplitFrontmatter(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		front   string
+		body    string
+		ok      bool
+	}{
+		{"normal", "---\ntier: draft\n---\n\nBody.\n", "tier: draft", "Body.\n", true},
+		{"crlf normalized", "---\r\ntier: draft\r\n---\r\n\r\nBody.\r\n", "tier: draft", "Body.\n", true},
+		{"unterminated fence", "---\ntier: draft\n", "", "---\ntier: draft\n", false},
+		{"no fence", "Body only\n", "", "Body only\n", false},
+		{"no newline after closing fence", "---\na: b\n---", "a: b", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			front, body, ok := splitFrontmatter(tc.content)
+			if front != tc.front || body != tc.body || ok != tc.ok {
+				t.Errorf("splitFrontmatter(%q) = (%q, %q, %v), want (%q, %q, %v)",
+					tc.content, front, body, ok, tc.front, tc.body, tc.ok)
+			}
+		})
+	}
+}
+
+func TestRenderSourcesBlock(t *testing.T) {
+	if got := renderSourcesBlock(nil); got != "sources:" {
+		t.Errorf("renderSourcesBlock(nil) = %q, want %q", got, "sources:")
+	}
+	if got := renderSourcesBlock([]string{"a", "b"}); got != "sources:\n  - a\n  - b" {
+		t.Errorf("renderSourcesBlock([a b]) = %q, want %q", got, "sources:\n  - a\n  - b")
+	}
+}
+
+func TestSetFrontmatterLine(t *testing.T) {
+	if got := setFrontmatterLine("tier: draft\nsources:\n  - one\n  - two\ntopic: auth", "sources", "sources: [x]"); got != "tier: draft\nsources: [x]\ntopic: auth" {
+		t.Errorf("setFrontmatterLine replace = %q, want %q", got, "tier: draft\nsources: [x]\ntopic: auth")
+	}
+	if got := setFrontmatterLine("tier: draft", "topic", "topic: auth"); got != "tier: draft\ntopic: auth" {
+		t.Errorf("setFrontmatterLine append = %q, want %q", got, "tier: draft\ntopic: auth")
 	}
 }

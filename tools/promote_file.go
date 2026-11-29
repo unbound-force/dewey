@@ -344,8 +344,15 @@ func restoreAppliedEdits(applied []promoteEdit) int {
 // component after the O_NOFOLLOW read is replaced (not followed) — no file
 // outside the allowed prefixes is ever modified (PW-FR-004 TOCTOU).
 func writeFileAtomic(path string, content []byte, mode os.FileMode) error {
+	return writeFileAtomicWithPattern(path, content, mode, ".promote-*.tmp")
+}
+
+// writeFileAtomicWithPattern is writeFileAtomic with the temp file's
+// os.CreateTemp pattern chosen by the caller, so a temp file a killed
+// process leaves behind names the feature that wrote it.
+func writeFileAtomicWithPattern(path string, content []byte, mode os.FileMode, pattern string) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".promote-*.tmp")
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return fmt.Errorf("create temp file in %s: %w", dir, err)
 	}

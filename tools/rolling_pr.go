@@ -1169,6 +1169,27 @@ func (e *gitEnv) planThemeWrites(ctx context.Context, theme Theme, input Rolling
 	return plan, nil
 }
 
+// themeArticleBase reads the theme's article as checked out (the base's
+// on the create path, the branch's on the update path) and resolves the
+// cited sources to keep: an article not yet written is an empty base,
+// and a nil existingCited derives from the base article.
+func (e *gitEnv) themeArticleBase(articlePath string, existingCited []string) (string, []string, error) {
+	base := ""
+	cleaned := filepath.Clean(articlePath)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
+		return "", nil, fmt.Errorf("distill rolling pr: read path escapes vault root: %s", articlePath)
+	}
+	if raw, err := os.ReadFile(filepath.Join(e.dir, cleaned)); err == nil {
+		base = string(raw)
+	} else if !os.IsNotExist(err) {
+		return "", nil, fmt.Errorf("distill rolling pr: read %s: %w", articlePath, err)
+	}
+	if existingCited == nil {
+		existingCited = parseArticleSources(base)
+	}
+	return base, existingCited, nil
+}
+
 // writeThemeFiles writes the theme's draft article and pending learning
 // hygiene into the working tree (the caller has the theme branch checked
 // out), skipping paths the regeneration guard protects, and returns the
@@ -1177,18 +1198,9 @@ func (e *gitEnv) writeThemeFiles(theme Theme, input RollingPRInput, skip map[str
 	articlePath := themeArticlePath(theme)
 	// The article as checked out (the base's on the create path, the
 	// branch's on the update path): the render keeps it and adds to it.
-	base := ""
-	cleaned := filepath.Clean(articlePath)
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
-		return nil, ReviewQueueArticle{}, fmt.Errorf("distill rolling pr: read path escapes vault root: %s", articlePath)
-	}
-	if raw, err := os.ReadFile(filepath.Join(e.dir, cleaned)); err == nil {
-		base = string(raw)
-	} else if !os.IsNotExist(err) {
-		return nil, ReviewQueueArticle{}, fmt.Errorf("distill rolling pr: read %s: %w", articlePath, err)
-	}
-	if existingCited == nil {
-		existingCited = parseArticleSources(base)
+	base, existingCited, err := e.themeArticleBase(articlePath, existingCited)
+	if err != nil {
+		return nil, ReviewQueueArticle{}, err
 	}
 	content, dropped, err := RenderThemeArticle(base, theme, input.Texts, DistillTierDraft)
 	if err != nil {

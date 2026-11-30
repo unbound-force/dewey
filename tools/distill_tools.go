@@ -356,8 +356,8 @@ func (d *Distill) GroupLearners(ctx context.Context, req *mcp.CallToolRequest, i
 	// Embedding a large scope takes minutes; the heartbeat keeps a client
 	// that resets its timeout on progress from cancelling the call.
 	prog := newProgressReporter(ctx, req, fmt.Sprintf("group_learners: grouping %d learnings", len(inScope)))
+	defer prog.close()
 	grouped := GroupLearners(ctx, groupInput, opts)
-	prog.close()
 	themes, deferred := DeferSmallThemes(grouped, grouping.MinThemeSize)
 	if input.RunID == "" {
 		payload := distillGroupResult{

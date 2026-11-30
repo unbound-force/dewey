@@ -555,7 +555,7 @@ func TestDistillRunRecorder_RewriteFailure(t *testing.T) {
 
 	t.Run("finish repairs", func(t *testing.T) {
 		vault := t.TempDir()
-		rec := newDistillRunRecorder(vault, "", themes)
+		rec := newDistillRunRecorder(vault, "", themes, nil)
 		path, err := rec.start()
 		if err != nil {
 			t.Fatalf("start: %v", err)
@@ -582,7 +582,7 @@ func TestDistillRunRecorder_RewriteFailure(t *testing.T) {
 
 	t.Run("finish reports", func(t *testing.T) {
 		vault := t.TempDir()
-		rec := newDistillRunRecorder(vault, "", themes)
+		rec := newDistillRunRecorder(vault, "", themes, nil)
 		path, err := rec.start()
 		if err != nil {
 			t.Fatalf("start: %v", err)

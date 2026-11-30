@@ -262,6 +262,9 @@ type distillGroupResult struct {
 	// grouped with, and where each came from, so a run's decisions can
 	// be traced to the calibration that produced them.
 	Grouping DistillGroupingConfig `json:"grouping"`
+	// Deferred lists the new themes held back below
+	// distill.min_theme_size; they are not in Themes.
+	Deferred []DeferredTheme `json:"deferred,omitempty"`
 }
 
 // distillGroupSummary is the group_learners tool's run_id result: a
@@ -272,9 +275,17 @@ type distillGroupSummary struct {
 	RunID string `json:"run_id"`
 	// ScopeSize is the number of in-scope identities grouped.
 	ScopeSize int `json:"scope_size"`
-	// Grouped is the number of identities the themes hold; it equals
-	// ScopeSize, since grouping partitions the scope.
+	// Grouped is the number of identities the themes hold. Grouping
+	// partitions the scope, so Grouped + DeferredMembers == ScopeSize.
 	Grouped int `json:"grouped"`
+	// DeferredThemes is the number of new themes held back below
+	// distill.min_theme_size; they open no PR this run.
+	DeferredThemes int `json:"deferred_themes,omitempty"`
+	// DeferredMembers is the number of learnings in DeferredThemes; they
+	// stay in scope for a later run.
+	DeferredMembers int `json:"deferred_members,omitempty"`
+	// MinThemeSize is the distill.min_theme_size this run grouped with.
+	MinThemeSize int `json:"min_theme_size"`
 	// EmbeddingsAvailable reports whether the embedding assignments ran.
 	EmbeddingsAvailable bool `json:"embeddings_available"`
 	// DecisionMix counts every theme's decisions by source.
@@ -342,12 +353,13 @@ func (d *Distill) GroupLearners(ctx context.Context, _ *mcp.CallToolRequest, inp
 	grouping := ReadDistillGroupingConfig(filepath.Join(d.vaultPath, deweyWorkspaceDir))
 	opts := GroupOptions{Embedder: d.embedder}
 	grouping.apply(&opts)
-	themes := GroupLearners(ctx, groupInput, opts)
+	themes, deferred := DeferSmallThemes(GroupLearners(ctx, groupInput, opts), grouping.MinThemeSize)
 	if input.RunID == "" {
 		payload := distillGroupResult{
 			Themes:              themes,
 			EmbeddingsAvailable: d.embedder != nil,
 			Grouping:            grouping,
+			Deferred:            deferred,
 		}
 		res, err := jsonTextResult(payload)
 		if err != nil {
@@ -359,6 +371,8 @@ func (d *Distill) GroupLearners(ctx context.Context, _ *mcp.CallToolRequest, inp
 		GroupedAt:           time.Now().UTC(),
 		EmbeddingsAvailable: d.embedder != nil,
 		Themes:              themes,
+		Deferred:            deferred,
+		MinThemeSize:        grouping.MinThemeSize,
 	}
 	if err := saveDistillRunState(d.vaultPath, state); err != nil {
 		return errorResult(fmt.Sprintf("group_learners: record themes to run %s: %v", state.RunID, err)), nil, nil
@@ -377,6 +391,9 @@ func summarizeGrouping(state distillRunState) distillGroupSummary {
 		RunID:               state.RunID,
 		ScopeSize:           len(state.InScope),
 		EmbeddingsAvailable: state.Grouping.EmbeddingsAvailable,
+		DeferredThemes:      len(state.Grouping.Deferred),
+		DeferredMembers:     deferredMemberCount(state.Grouping.Deferred),
+		MinThemeSize:        state.Grouping.MinThemeSize,
 		DecisionMix:         make(map[string]int),
 		Themes:              make([]distillThemeSummary, 0, len(state.Grouping.Themes)),
 	}
@@ -436,6 +453,12 @@ type distillRollingPRResult struct {
 	// Artifact is the recorded run artifact's path (joined from the
 	// vault root; FR-021 audit surface).
 	Artifact string `json:"artifact"`
+	// NoOpReason is set when the run opened no PR because every theme
+	// was deferred below distill.min_theme_size.
+	NoOpReason string `json:"no_op_reason,omitempty"`
+	// DeferredThemes counts the new themes the run held back below
+	// distill.min_theme_size.
+	DeferredThemes int `json:"deferred_themes,omitempty"`
 }
 
 // RollingPR implements the `rolling_pr` MCP tool: create or update one
@@ -460,6 +483,7 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 		return errorResult("rolling_pr: pass run_id or themes, not both — run_id is the supported input; themes is deprecated"), nil, nil
 	}
 	themes := input.Themes
+	var deferred []DeferredTheme
 	if input.RunID != "" {
 		state, err := d.loadFreshRun(ctx, input.RunID)
 		if err != nil {
@@ -469,6 +493,10 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 			return errorResult(fmt.Sprintf("rolling_pr: run %s has no themes yet — call group_learners with this run_id first", state.RunID)), nil, nil
 		}
 		themes = state.Grouping.Themes
+		deferred = state.Grouping.Deferred
+	}
+	if len(themes) == 0 && len(deferred) > 0 {
+		return d.deferredNoOp(input, deferred)
 	}
 	if len(themes) == 0 {
 		return errorResult("rolling_pr: no themes — pass the run_id group_learners recorded its themes to; an empty grouping has no PRs to roll"), nil, nil
@@ -500,7 +528,7 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 		if err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
-		return rollingPRResult(results, "")
+		return rollingPRResult(results, "", len(deferred))
 	}
 	// The run artifact is the audit surface for what the run touched
 	// (FR-021): every theme grouped, every PR created or updated, and
@@ -511,7 +539,7 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 	// theme (a dirty tracked tree, a failed gh pr list, an invalid
 	// branch) is also on record: status incomplete, no completed
 	// themes, and the refusal as its error.
-	rec := newDistillRunRecorder(d.vaultPath, input.RunID, themes)
+	rec := newDistillRunRecorder(d.vaultPath, input.RunID, themes, deferred)
 	artifact, err := rec.start()
 	if err != nil {
 		return errorResult(fmt.Sprintf("rolling_pr: record run artifact: %v", err)), nil, nil
@@ -524,12 +552,36 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 	if runErr != nil {
 		return errorResult(fmt.Sprintf("%v (run artifact %s records the %d theme(s) finished before the failure)", runErr, artifact, rec.completed())), nil, nil
 	}
-	return rollingPRResult(results, artifact)
+	return rollingPRResult(results, artifact, len(deferred))
+}
+
+// deferredNoOp ends a rolling_pr run whose every theme was deferred
+// below distill.min_theme_size: no PR to open, so a real run records the
+// FR-021 no-op artifact and a dry run records nothing.
+func (d *Distill) deferredNoOp(input DistillRollingPRInput, deferred []DeferredTheme) (*mcp.CallToolResult, any, error) {
+	artifact := ""
+	if !input.DryRun {
+		var err error
+		artifact, err = RecordDeferredDistillRun(d.vaultPath, input.RunID, deferred)
+		if err != nil {
+			return errorResult(fmt.Sprintf("rolling_pr: record no-op artifact: %v", err)), nil, nil
+		}
+	}
+	res, err := jsonTextResult(distillRollingPRResult{
+		Results:        []RollingPRResult{},
+		Artifact:       artifact,
+		NoOpReason:     NoOpReasonAllThemesDeferred,
+		DeferredThemes: len(deferred),
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("rolling_pr: %w", err)
+	}
+	return res, nil, nil
 }
 
 // rollingPRResult renders the rolling_pr tool result.
-func rollingPRResult(results []RollingPRResult, artifact string) (*mcp.CallToolResult, any, error) {
-	res, err := jsonTextResult(distillRollingPRResult{Results: results, Artifact: artifact})
+func rollingPRResult(results []RollingPRResult, artifact string, deferred int) (*mcp.CallToolResult, any, error) {
+	res, err := jsonTextResult(distillRollingPRResult{Results: results, Artifact: artifact, DeferredThemes: deferred})
 	if err != nil {
 		return nil, nil, fmt.Errorf("rolling_pr: %w", err)
 	}
@@ -562,11 +614,12 @@ type distillRunRecorder struct {
 	writeErr error
 }
 
-// newDistillRunRecorder builds the recorder's initial record:
-// theme names sorted and the scope size the themes partition.
-func newDistillRunRecorder(vaultDir, runID string, themes []Theme) *distillRunRecorder {
+// newDistillRunRecorder builds the recorder's initial record: theme
+// names sorted, the deferred themes' names, and the scope size the
+// themes and deferred themes together partition.
+func newDistillRunRecorder(vaultDir, runID string, themes []Theme, deferred []DeferredTheme) *distillRunRecorder {
 	themeNames := make([]string, 0, len(themes))
-	scopeSize := 0
+	scopeSize := deferredMemberCount(deferred)
 	for _, t := range themes {
 		themeNames = append(themeNames, t.Name)
 		scopeSize += len(t.Members)
@@ -583,6 +636,7 @@ func newDistillRunRecorder(vaultDir, runID string, themes []Theme) *distillRunRe
 			Themes:          themeNames,
 			ThemesCompleted: []string{},
 			PRsTouched:      []string{},
+			DeferredThemes:  deferredThemeNames(deferred),
 		},
 	}
 }

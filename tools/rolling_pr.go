@@ -241,6 +241,11 @@ const NoOpReasonEmptyScope = "empty scope"
 // posture is the specified behavior, not a degradation.
 const NoOpReasonSupervisorUnavailable = "supervisor command profile unavailable"
 
+// NoOpReasonAllThemesDeferred is the FR-021 no-op reason for a run whose
+// every theme was a new theme below distill.min_theme_size: the run
+// opened no PR, and its learnings stay in scope for a later run.
+const NoOpReasonAllThemesDeferred = "every theme deferred below min_theme_size"
+
 // distillRunRecordSchema is the current DistillRunRecord JSON schema
 // version. Consumers that evolve the record shape bump this constant and
 // branch on the written value; historical files keep the version they
@@ -293,6 +298,9 @@ type DistillRunRecord struct {
 	// NoOpReason carries the FR-021 reason on no-op runs; empty on runs
 	// that opened or updated PRs.
 	NoOpReason string `json:"no_op_reason,omitempty"`
+	// DeferredThemes lists the new themes the run held back below
+	// distill.min_theme_size, sorted; their learnings stay in scope.
+	DeferredThemes []string `json:"deferred_themes,omitempty"`
 	// Error is the failure that stopped an incomplete run.
 	Error string `json:"error,omitempty"`
 }
@@ -370,6 +378,29 @@ func RecordNoOpDistillRun(vaultDir string, scope ScopeSet) (string, error) {
 		Themes:     []string{},
 		PRsTouched: []string{},
 		NoOpReason: NoOpReasonEmptyScope,
+	}
+	return WriteDistillRunArtifact(vaultDir, record)
+}
+
+// RecordDeferredDistillRun writes the FR-021 no-op artifact for a run
+// whose every theme was deferred below distill.min_theme_size, and
+// returns the artifact path. The run opened no PR; the record names the
+// deferred themes and counts their learnings in ScopeSize, since they
+// were the run's whole scope. Refuses an empty deferred list — that is
+// not a deferral, and the empty-scope no-op has its own record.
+func RecordDeferredDistillRun(vaultDir, runID string, deferred []DeferredTheme) (string, error) {
+	if len(deferred) == 0 {
+		return "", fmt.Errorf("distill run artifact: deferred no-op record with no deferred themes")
+	}
+	record := DistillRunRecord{
+		Schema:         distillRunRecordSchema,
+		RunAt:          time.Now().UTC(),
+		RunID:          runID,
+		ScopeSize:      deferredMemberCount(deferred),
+		Themes:         []string{},
+		PRsTouched:     []string{},
+		NoOpReason:     NoOpReasonAllThemesDeferred,
+		DeferredThemes: deferredThemeNames(deferred),
 	}
 	return WriteDistillRunArtifact(vaultDir, record)
 }

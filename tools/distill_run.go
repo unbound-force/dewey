@@ -95,8 +95,13 @@ type distillRunGrouping struct {
 	GroupedAt time.Time `json:"grouped_at"`
 	// EmbeddingsAvailable mirrors the tool result's field.
 	EmbeddingsAvailable bool `json:"embeddings_available"`
-	// Themes is the full grouping output.
+	// Themes is the grouping output that opens or updates rolling PRs.
 	Themes []Theme `json:"themes"`
+	// Deferred lists the new themes held back below
+	// distill.min_theme_size; their learnings stay in scope.
+	Deferred []DeferredTheme `json:"deferred,omitempty"`
+	// MinThemeSize is the distill.min_theme_size the grouping used.
+	MinThemeSize int `json:"min_theme_size,omitempty"`
 }
 
 // scopeDigest is a sha256 over the sorted in-scope identities, one per

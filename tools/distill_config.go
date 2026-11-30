@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 
@@ -26,6 +27,13 @@ const (
 	// groupingSourceDefault marks a value that fell back to the
 	// built-in default (absent everywhere, or invalid where set).
 	groupingSourceDefault = "default"
+	// defaultMinThemeSize defers no new theme: every theme opens a
+	// rolling PR, whatever its size (the behavior before
+	// distill.min_theme_size existed).
+	defaultMinThemeSize = 1
+	// maxMinThemeSize bounds min_theme_size so the float-to-int
+	// conversion is always exact; no real theme threshold comes close.
+	maxMinThemeSize = 10000
 )
 
 // distillConfigFile is the subset of config.yaml the distill grouping
@@ -35,6 +43,10 @@ type distillConfigFile struct {
 	Distill struct {
 		SimilarityThreshold *float64 `yaml:"similarity_threshold"`
 		TieMargin           *float64 `yaml:"tie_margin"`
+		// MinThemeSize is read as a number and checked for being a whole
+		// number, so a fractional value warns instead of failing the
+		// decode and silently dropping the whole distill section.
+		MinThemeSize *float64 `yaml:"min_theme_size"`
 	} `yaml:"distill"`
 }
 
@@ -56,6 +68,14 @@ type DistillGroupingConfig struct {
 	// TieMarginSource names where TieMargin came from: a config.yaml
 	// path, or "default".
 	TieMarginSource string `json:"tie_margin_source"`
+	// MinThemeSize is the fewest members a new theme (one with no
+	// existing compiled article) needs to open a rolling PR; smaller new
+	// themes are deferred and their learnings stay in scope for a later
+	// run. 1 (the default) defers nothing.
+	MinThemeSize int `json:"min_theme_size"`
+	// MinThemeSizeSource names where MinThemeSize came from: a
+	// config.yaml path, or "default".
+	MinThemeSizeSource string `json:"min_theme_size_source"`
 	// Warnings lists invalid configured values that fell back to the
 	// default, one human-readable line each.
 	Warnings []string `json:"warnings,omitempty"`
@@ -69,7 +89,8 @@ type DistillGroupingConfig struct {
 // Each field resolves independently, so a vault can override one value
 // and inherit the other. An invalid value (threshold outside (0,1),
 // margin outside [0,0.5)) is logged as a warning and falls back to the
-// default — it does not fall through to a lower-precedence file.
+// default — it does not fall through to a lower-precedence file. The
+// same rules apply to min_theme_size (an integer of at least 1).
 func ReadDistillGroupingConfig(deweyDir string) DistillGroupingConfig {
 	cfg := ResolveDistillGroupingConfig(deweyDir)
 	for _, w := range cfg.Warnings {
@@ -95,35 +116,69 @@ func resolveDistillGroupingConfig(vaultDir, globalDir string) DistillGroupingCon
 		TieMargin:                 defaultTieMargin,
 		SimilarityThresholdSource: groupingSourceDefault,
 		TieMarginSource:           groupingSourceDefault,
+		MinThemeSize:              defaultMinThemeSize,
+		MinThemeSizeSource:        groupingSourceDefault,
 	}
-	var thresholdSet, marginSet bool
+	var thresholdSet, marginSet, minSizeSet bool
 	for _, dir := range []string{vaultDir, globalDir} {
 		path, file := readDistillConfigFile(dir)
 		if file == nil {
 			continue
 		}
+		// Each field takes the first file that sets it, valid or not:
+		// an invalid value falls back to the default rather than
+		// through to a lower-precedence file.
 		if v := file.Distill.SimilarityThreshold; v != nil && !thresholdSet {
 			thresholdSet = true
-			if *v > 0 && *v < 1 {
-				cfg.SimilarityThreshold, cfg.SimilarityThresholdSource = *v, path
-			} else {
-				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf(
-					"%s: distill.similarity_threshold %v is outside (0,1); using default %v",
-					path, *v, defaultSimilarityThreshold))
-			}
+			cfg.setThreshold(path, *v)
 		}
 		if v := file.Distill.TieMargin; v != nil && !marginSet {
 			marginSet = true
-			if *v >= 0 && *v < 0.5 {
-				cfg.TieMargin, cfg.TieMarginSource = *v, path
-			} else {
-				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf(
-					"%s: distill.tie_margin %v is outside [0,0.5); using default %v",
-					path, *v, defaultTieMargin))
-			}
+			cfg.setTieMargin(path, *v)
+		}
+		if v := file.Distill.MinThemeSize; v != nil && !minSizeSet {
+			minSizeSet = true
+			cfg.setMinThemeSize(path, *v)
 		}
 	}
 	return cfg
+}
+
+// setThreshold takes a configured similarity_threshold from path, or
+// warns and keeps the default when it is outside (0,1).
+func (c *DistillGroupingConfig) setThreshold(path string, v float64) {
+	if v > 0 && v < 1 {
+		c.SimilarityThreshold, c.SimilarityThresholdSource = v, path
+		return
+	}
+	c.Warnings = append(c.Warnings, fmt.Sprintf(
+		"%s: distill.similarity_threshold %v is outside (0,1); using default %v",
+		path, v, defaultSimilarityThreshold))
+}
+
+// setTieMargin takes a configured tie_margin from path, or warns and
+// keeps the default when it is outside [0,0.5).
+func (c *DistillGroupingConfig) setTieMargin(path string, v float64) {
+	if v >= 0 && v < 0.5 {
+		c.TieMargin, c.TieMarginSource = v, path
+		return
+	}
+	c.Warnings = append(c.Warnings, fmt.Sprintf(
+		"%s: distill.tie_margin %v is outside [0,0.5); using default %v",
+		path, v, defaultTieMargin))
+}
+
+// setMinThemeSize takes a configured min_theme_size from path, or warns
+// and keeps the default when it is not a whole number from 1 to
+// maxMinThemeSize.
+func (c *DistillGroupingConfig) setMinThemeSize(path string, v float64) {
+	if v >= 1 && v <= maxMinThemeSize && v == math.Trunc(v) {
+		c.MinThemeSize, c.MinThemeSizeSource = int(v), path
+		return
+	}
+	c.Warnings = append(c.Warnings, fmt.Sprintf(
+		"%s: distill.min_theme_size %v is not a whole number from 1 to %d; using default %v",
+		path, v, maxMinThemeSize, defaultMinThemeSize))
 }
 
 // readDistillConfigFile parses {dir}/config.yaml's distill section,

@@ -27,6 +27,7 @@ import {
   type InvokeAgentResult,
   type ModelIdentity,
 } from "../../lib/agent-executor.js"
+import { classifyGhFailure } from "../../lib/gh-error.js"
 import {
   DEFAULT_CEILING_MS,
   MAX_TIMEOUT_MS,
@@ -104,6 +105,16 @@ import {
   type ReviewerManifest,
   type YamlParser,
 } from "../../lib/reviewer-manifest.js"
+import {
+  appendSpecReviewIterationToState,
+  readSpecReviewGateRecord,
+} from "../../lib/progress-state.js"
+import {
+  evaluateSpecReviewGate,
+  nextSpecReviewIteration,
+  specReviewFindingIds,
+  SPEC_REVIEW_ITERATION_CAP,
+} from "../../lib/uf-workflow-types.js"
 export { createBunYamlParser, parseReviewerManifest, type YamlParser } from "../../lib/reviewer-manifest.js"
 
 const MATRIX_PATH = ".uf/review-matrix.yaml"
@@ -112,6 +123,12 @@ const MANIFEST_PATH = ".uf/reviewer-capabilities.yaml"
 const PLAN_VERSION = 1
 const REVIEW_DISPATCH_SCHEMA_VERSION = "1.0.0"
 const REVIEW_VERDICT_SCHEMA_VERSION = "2.0.0"
+const REVIEW_DISPATCH_FAILURE_SCHEMA_VERSION = "1.0.0"
+// Distinct from REVIEW_DISPATCH_ARTIFACT_TYPE ("review-dispatch") so
+// consumers that select success envelopes — resume detection's
+// parseReviewDispatchArtifact is fail-open on foreign types — keep
+// ignoring failure records (RD-FR-066, design D3).
+const REVIEW_DISPATCH_FAILURE_ARTIFACT_TYPE = "review-dispatch-failure"
 const PRODUCER_VERSION = "1.0.0"
 const MAX_CORRELATION_ATTEMPTS = 32
 
@@ -755,6 +772,15 @@ interface PersistedRunData {
   readonly findings: z.infer<typeof RunFindingSchema>[]
   readonly proposals: LessonProposal[]
   readonly text: string
+  /**
+   * Finish reason reported by the child's final step-finish part
+   * (RD-FR-060), null when unreported or when the executor failed the
+   * run before a final response. Run-file only: DispatchRunSchema is
+   * strict and the consolidate_dispatch dispatchRuns mapping deliberately
+   * omits this field. Older run files that predate the field remain
+   * valid (undefined reads as not length-terminated).
+   */
+  readonly finish_reason?: string | null
   readonly read_only: boolean
   /**
    * Full resolved prompt text (inline prompt or promptFile contents) used to
@@ -944,6 +970,43 @@ const FinalizeInputSchema = z
   })
   .strict()
 
+// Sanity bounds of the failure-record payload (RD-FR-066, design D3),
+// sized above the natural error-composition ceilings so no real failure is
+// refused: the structural ceiling is roughly 100 KiB of composed
+// formatValidationError text (one issue per invalid field path over a
+// schema of bounded arrays, each Zod message short), the semantic ceiling
+// is roughly 34,000 short strings (contributor/consolidated cross-checks
+// at the payload's 64-run/512-finding maxima). The bounds fail closed and
+// never truncate: a composition beyond them leaves no record (design D4
+// degradation) rather than a silently damaged one.
+const FAILURE_RECORD_ERROR_CHARS = 131_072
+const FAILURE_RECORD_ERROR_ENTRIES = 65_536
+
+/**
+ * Strict payload persisted inside a review-dispatch-failure record
+ * (RD-FR-066, design D3). `dispatch_correlation_id` is the dispatch's
+ * correlation id when one was UUID-usable at failure time and null
+ * otherwise (a structural rejection of a garbage input has no usable id);
+ * `command` and `mode` ride along only when the failed input knew them.
+ * `errors` carries the finalizer's complete array verbatim, bounded by the
+ * sanity limits above. `status` is fixed to "failed" — the record exists
+ * only on failure paths — and unknown keys are rejected so a tampered
+ * record fails closed when read back.
+ */
+export const ReviewDispatchFailurePayloadSchema = z
+  .object({
+    dispatch_correlation_id: UUIDSchema.nullable(),
+    command: ReviewDispatchPayloadSchema.shape.command.optional(),
+    mode: ReviewDispatchPayloadSchema.shape.mode.optional(),
+    status: z.literal("failed"),
+    operation_verdict: GenericVerdictSchema,
+    errors: z
+      .array(z.string().min(1).max(FAILURE_RECORD_ERROR_CHARS))
+      .min(1)
+      .max(FAILURE_RECORD_ERROR_ENTRIES),
+  })
+  .strict()
+
 type ReviewMatrix = z.infer<typeof ReviewMatrixSchema>
 type Tier = z.infer<typeof TierSchema>
 type Source = (typeof SOURCE_VALUES)[number]
@@ -1032,6 +1095,34 @@ export interface ReviewDispatchEnvelope {
   readonly payload: ReviewDispatchPayload
 }
 
+/** Payload of a review-dispatch-failure record (RD-FR-066, design D3). */
+export type ReviewDispatchFailurePayload = z.output<typeof ReviewDispatchFailurePayloadSchema>
+
+/**
+ * Hero Interface Contract envelope emitted for a failed finalization
+ * (RD-FR-066, design D3): the same shape as the success artifact's
+ * envelope, distinguished by `artifact_type` `review-dispatch-failure` so
+ * consumers that select `review-dispatch` envelopes keep ignoring it. The
+ * context carries best-effort provenance — a field the failed input could
+ * not supply reads as "unknown" — keyed by the record's own correlation
+ * id, which is the dispatch's when UUID-usable and freshly minted
+ * otherwise.
+ */
+export interface ReviewDispatchFailureEnvelope {
+  readonly hero: "the-divisor"
+  readonly version: "1.0.0"
+  readonly timestamp: string
+  readonly artifact_type: "review-dispatch-failure"
+  readonly schema_version: "1.0.0"
+  readonly context: {
+    readonly branch: string
+    readonly commit: string
+    readonly correlation_id: string
+    readonly workflow_id: string
+  }
+  readonly payload: ReviewDispatchFailurePayload
+}
+
 /** Canonical review-verdict version 2 decision projection returned for dual emission. */
 export interface ReviewVerdictDecisionData {
   readonly schema_version: "2.0.0"
@@ -1064,12 +1155,28 @@ export interface CalculatedAssessment {
   readonly review_verdict: ReviewVerdictDecisionData
 }
 
+/**
+ * Locator of the failure record persisted for a failed finalization
+ * (RD-FR-066, design D3). The record's correlation id is its own — a
+ * re-failed dispatch appends a new record rather than overwriting, so
+ * it can differ from the dispatch's — and the path points under
+ * `.uf/artifacts/dispatch/`. Null when no record was written: success
+ * results persist none, and a record write that itself failed must not
+ * mask the finalization failure (design D4).
+ */
+export interface FailureRecordReference {
+  readonly correlation_id: string
+  readonly path: string
+}
+
 /** Deterministic structured response returned by finalize_review_dispatch. */
 export interface FinalizeReviewDispatchResult {
   readonly status: "success" | "failed"
   readonly operation_verdict: GenericVerdict
   readonly correlation_id: string | null
   readonly artifact_path: string | null
+  /** Failure-record locator (RD-FR-066, design D3); null when none was written. */
+  readonly failure_record: FailureRecordReference | null
   readonly review_dispatch: ReviewDispatchEnvelope | null
   readonly review_verdict: ReviewVerdictDecisionData | null
   readonly calculated_assessment: CalculatedAssessment | null
@@ -1521,11 +1628,23 @@ interface ResolvedRun {
   readonly tier: Tier | null
   readonly model: string | null
   readonly variant: string | null
+  /** Internal profile-name provenance for advisory emission; never emitted into PlanEntry. */
+  readonly profileName: string | null
   readonly reasonCode: string
   readonly reason: string
   readonly validationErrors: readonly string[]
 }
 
+/**
+ * Resolves authoritative `runs.<mode>.<agent>` matrix entries. The profile
+ * form threads the named profile as internal provenance (consumed when the
+ * planner emits the D1 advisory for advisor destinations on the same
+ * profile); the direct-model form carries no profile. D2 (RD-FR-064): a
+ * profile with no configured model makes an explicit-source run
+ * unexecutable — explicit runs never inherit the host model — so the run
+ * records a validation error, its entry flips to skip, and the plan returns
+ * INCONCLUSIVE.
+ */
 function explicitRuns(matrix: ReviewMatrix, mode: MatrixMode, agent: string): ResolvedRun[] | null {
   const configured = matrix.runs?.[mode]?.[agent]
   if (configured === undefined) {
@@ -1538,6 +1657,7 @@ function explicitRuns(matrix: ReviewMatrix, mode: MatrixMode, agent: string): Re
         tier: null,
         model: run.model,
         variant: run.variant ?? null,
+        profileName: null,
         reasonCode: "explicit-run",
         reason: "authoritative matrix run",
         validationErrors: [],
@@ -1545,12 +1665,28 @@ function explicitRuns(matrix: ReviewMatrix, mode: MatrixMode, agent: string): Re
     }
     try {
       const resolved = profilePair(matrix, run.profile, run.variant)
+      // D2 (RD-FR-064): an explicit-source run never reaches host-model
+      // inheritance — execution rejects it with non-retryable
+      // tier_model_unavailable before any child session exists — so a
+      // model-less profile makes the run unexecutable as written. Fail
+      // closed at plan time rather than emit a doomed ready plan. This
+      // also closes the model-less non-tier variant, where execution
+      // would silently resolve the standard profile. Advisor and host
+      // destinations on the same profile are governed by RD-FR-063.
+      const unexecutable = resolved.model === null
       return {
         source: "explicit",
         ...resolved,
-        reasonCode: "explicit-run",
-        reason: "authoritative matrix run",
-        validationErrors: [],
+        profileName: run.profile,
+        reasonCode: unexecutable ? "invalid-explicit-run" : "explicit-run",
+        reason: unexecutable ? "explicit run failed validation" : "authoritative matrix run",
+        validationErrors: unexecutable
+          ? [
+              `profile "${run.profile}" has no model configured in the review matrix; ` +
+                `explicit-source runs cannot inherit the host model; ` +
+                `configure profiles.${run.profile}.model in .uf/review-matrix.yaml or the gitignored override`,
+            ]
+          : [],
       }
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : "invalid explicit run"
@@ -1559,6 +1695,7 @@ function explicitRuns(matrix: ReviewMatrix, mode: MatrixMode, agent: string): Re
         tier: null,
         model: null,
         variant: null,
+        profileName: null,
         reasonCode: "invalid-explicit-run",
         reason: "explicit run failed validation",
         validationErrors: [message],
@@ -1567,6 +1704,15 @@ function explicitRuns(matrix: ReviewMatrix, mode: MatrixMode, agent: string): Re
   })
 }
 
+/**
+ * Resolves an agent's runs by matrix precedence: explicit runs (validated
+ * per D2/RD-FR-064 in explicitRuns), advisor-selected profile runs, then the
+ * host fallback. Advisor runs thread the selected profile as internal
+ * provenance so the planner can emit the D1 advisory (RD-FR-063) when that
+ * profile has no model — the run stays includable and inherits the parent
+ * session's active model at execution (#693). Host-fallback runs carry no
+ * profile and emit no advisory.
+ */
 function baseRuns(matrix: ReviewMatrix, mode: MatrixMode, agent: string): ResolvedRun[] {
   const explicit = explicitRuns(matrix, mode, agent)
   if (explicit !== null) {
@@ -1579,6 +1725,7 @@ function baseRuns(matrix: ReviewMatrix, mode: MatrixMode, agent: string): Resolv
       {
         source: "advisor",
         ...resolved,
+        profileName: selectedProfile,
         reasonCode: "advisor-run",
         reason: `advisor selected ${selectedProfile} profile`,
         validationErrors: [],
@@ -1591,6 +1738,7 @@ function baseRuns(matrix: ReviewMatrix, mode: MatrixMode, agent: string): Resolv
       tier: null,
       model: null,
       variant: null,
+      profileName: null,
       reasonCode: "host-fallback",
       reason: "no explicit or advisor run; use the active host model",
       validationErrors: [],
@@ -1633,6 +1781,7 @@ function addAugmentation(
     {
       source: "advisor",
       ...resolved,
+      profileName: tier,
       reasonCode: "risk-augmentation",
       reason: `opt-in risk augmentation selected adjacent ${tier} profile`,
       validationErrors: [],
@@ -1674,6 +1823,7 @@ function fullPanelRuns(matrix: ReviewMatrix): ResolvedRun[] {
     {
       source: "advisor",
       ...resolved,
+      profileName: "standard",
       reasonCode: "full-panel",
       reason: "full panel forces one standard-profile run",
       validationErrors: [],
@@ -1955,6 +2105,10 @@ function buildPlan(
   const omissions: PlanOmission[] = []
   const errors: string[] = []
   const includedAgents = new Set<string>()
+  // D1 (RD-FR-063): advisor-destination agents per model-less profile,
+  // accumulated during Pass 2 so the planner emits one advisory per distinct
+  // profile after the pass completes.
+  const modellessAdvisorAgents = new Map<string, string[]>()
 
   // Pass 1: Evaluate relevance for all agents.
   const relevanceIncluded = new Map<string, string>() // agent → reason_code
@@ -2017,6 +2171,23 @@ function buildPlan(
     deduplicated.runs.forEach((run, index) => {
       if (run.validationErrors.length > 0) {
         errors.push(`${agent} run ${index + 1}: ${run.validationErrors.join("; ")}`)
+      }
+      // D1 (RD-FR-063): an advisor-destination include-entry on a model-less
+      // profile inherits the parent session's active model at execution
+      // (#693) — the sanctioned fallback — so it stays includable; track it
+      // per profile for the post-Pass-2 advisory. Host-source entries carry
+      // no profile; explicit-source entries fail closed in explicitRuns (D2).
+      if (
+        run.source === "advisor" &&
+        run.model === null &&
+        run.profileName !== null &&
+        run.validationErrors.length === 0
+      ) {
+        const affected = modellessAdvisorAgents.get(run.profileName) ?? []
+        if (!affected.includes(agent)) {
+          affected.push(agent)
+          modellessAdvisorAgents.set(run.profileName, affected)
+        }
       }
       entries.push({
         agent,
@@ -2083,6 +2254,23 @@ function buildPlan(
     })
   }
 
+  // D1 (RD-FR-063): one LOW advisory per distinct model-less profile behind
+  // advisor-destination include-entries, appended to the existing advisory
+  // block and sorted by profile name. The plan stays ready — the host-model
+  // inheritance fallback is sanctioned execution (#693) — so this is a
+  // signal, not a failure.
+  for (const profileName of [...modellessAdvisorAgents.keys()].sort()) {
+    const affectedAgents = modellessAdvisorAgents.get(profileName) ?? []
+    advisories.push({
+      severity: "LOW",
+      description:
+        `profile "${profileName}" has no model configured in the review matrix; ` +
+        `advisor-destination runs (${affectedAgents.join(", ")}) will inherit the ` +
+        `parent session's active model at execution (advisor host-model fallback, #693); ` +
+        `configure profiles.${profileName}.model in .uf/review-matrix.yaml or the gitignored override`,
+    })
+  }
+
   const orderedErrors = [...new Set(errors)].sort()
   const status = orderedErrors.length === 0 ? "ready" : "inconclusive"
   return {
@@ -2105,6 +2293,16 @@ function buildPlan(
 
 /**
  * Produces a deterministic dispatch plan from raw change inputs and injected policy dependencies.
+ *
+ * Tier resolvability: advisor-destination include-entries that resolve to a
+ * profile with no configured model keep `status: "ready"` — execution
+ * inherits the parent session's active model (#693) — and the plan appends
+ * one LOW advisory per distinct affected profile naming the agents, the
+ * fallback, and the remediation (RD-FR-063). Explicit `runs.<mode>.<agent>`
+ * profile runs against a model-less profile fail closed: a validation error
+ * names the profile, the entry is skipped, and the plan returns INCONCLUSIVE
+ * (RD-FR-064).
+ *
  * @param rawInput Untrusted tool input.
  * @param dependencies Policy I/O and YAML parser dependencies.
  * @returns A ready plan or a fail-closed INCONCLUSIVE plan.
@@ -2623,6 +2821,113 @@ function envelopeFor(
   }
 }
 
+/** Best-effort provenance context carried by a failure record's envelope. */
+interface FailureRecordProvenance {
+  readonly branch: string
+  readonly commit: string
+  readonly workflow_id: string
+}
+
+/**
+ * Projects one provenance field through its schema, copying it verbatim
+ * when it validates and degrading to "unknown" when it does not.
+ *
+ * @param schema The ArtifactProvenanceSchema field the value must satisfy.
+ * @param value Untrusted candidate value from the failed input.
+ * @returns The validated field, or "unknown" when unusable.
+ */
+function bestEffortProvenanceField(schema: z.ZodType<string>, value: unknown): string {
+  const parsed = schema.safeParse(value)
+  return parsed.success ? parsed.data : "unknown"
+}
+
+/**
+ * Best-effort provenance context for a failure record (RD-FR-066, design
+ * D3). Provenance resolves only from the failed finalization's own input —
+ * never from the local checkout or a mutable ref — so a record cannot
+ * misattribute a failure to a checkout that differs from the reviewed
+ * head. Each field is validated independently: a garbage input may still
+ * carry a usable branch, and a schema-valid input always projects whole.
+ *
+ * @param candidate Untrusted provenance candidate from the failed input.
+ * @returns Per-field provenance, "unknown" wherever unusable.
+ */
+function bestEffortFailureProvenance(candidate: unknown): FailureRecordProvenance {
+  const record = asRecord(candidate)
+  return {
+    branch: bestEffortProvenanceField(ArtifactProvenanceSchema.shape.branch, record.branch),
+    commit: bestEffortProvenanceField(ArtifactProvenanceSchema.shape.commit, record.commit),
+    workflow_id: bestEffortProvenanceField(ArtifactProvenanceSchema.shape.workflow_id, record.workflow_id),
+  }
+}
+
+/**
+ * Builds the Hero Interface Contract envelope for one failed finalization's
+ * record (RD-FR-066, design D3). Pure over its arguments (Constitution IV):
+ * the payload is validated against the strict failure-record schema — the
+ * sanity bounds fail closed and never truncate — the record correlation id
+ * must be a UUID, and the provenance context is projected best-effort from
+ * the failed input. Persistence (the design D3 atomic publish discipline)
+ * is the caller's concern.
+ *
+ * @param payload Failure facts: the dispatch correlation id (null when
+ *   unusable), command and mode when known, status, the operation verdict,
+ *   and the complete errors verbatim.
+ * @param provenance Untrusted provenance candidate from the failed input.
+ * @param recordCorrelationID The record's identity: the dispatch's
+ *   correlation id when UUID-usable, else a freshly minted one.
+ * @param timestamp Envelope timestamp (ISO 8601, from the injected clock).
+ * @returns The schema-valid review-dispatch-failure envelope.
+ * @throws When the payload exceeds its sanity bounds or the record
+ *   correlation id is not a UUID, so the caller degrades per design D4
+ *   (no record, failure_record null, one appended result error).
+ */
+export function buildFailureRecordEnvelope(
+  payload: ReviewDispatchFailurePayload,
+  provenance: unknown,
+  recordCorrelationID: string,
+  timestamp: string,
+): ReviewDispatchFailureEnvelope {
+  const parsedPayload = ReviewDispatchFailurePayloadSchema.safeParse(payload)
+  if (!parsedPayload.success) {
+    // Fail closed, never truncate (RD-FR-066): an over-bound composition
+    // throws so the caller writes no record (design D4 degradation) rather
+    // than a silently damaged one.
+    throw new Error(`validate failure record payload: ${formatValidationError(parsedPayload.error)}`)
+  }
+  const parsedCorrelationID = UUIDSchema.safeParse(recordCorrelationID)
+  if (!parsedCorrelationID.success) {
+    throw new Error("failure record correlation id is not a UUID")
+  }
+  const context = bestEffortFailureProvenance(provenance)
+  const validated = parsedPayload.data
+  return {
+    hero: "the-divisor",
+    version: PRODUCER_VERSION,
+    timestamp,
+    artifact_type: REVIEW_DISPATCH_FAILURE_ARTIFACT_TYPE,
+    schema_version: REVIEW_DISPATCH_FAILURE_SCHEMA_VERSION,
+    context: {
+      branch: context.branch,
+      commit: context.commit,
+      correlation_id: parsedCorrelationID.data,
+      workflow_id: context.workflow_id,
+    },
+    // Canonical key order — dispatch_correlation_id, command, mode, status,
+    // operation_verdict, errors — keeps the persisted record deterministic
+    // no matter how the caller assembled the payload; absent optional keys
+    // stay absent rather than serializing as explicit undefined.
+    payload: {
+      dispatch_correlation_id: validated.dispatch_correlation_id,
+      ...(validated.command === undefined ? {} : { command: validated.command }),
+      ...(validated.mode === undefined ? {} : { mode: validated.mode }),
+      status: validated.status,
+      operation_verdict: validated.operation_verdict,
+      errors: validated.errors,
+    },
+  }
+}
+
 /**
  * Reorders a payload for persistence so a reader that only sees the head of
  * the artifact still gets the decision, findings, advisories, and lesson
@@ -2707,12 +3012,224 @@ async function persistEnvelope(
   }
 }
 
-function structuralFailure(error: z.ZodError): FinalizeReviewDispatchResult {
+/**
+ * Persists one failed finalization's record (RD-FR-066, design D3) to
+ * `.uf/artifacts/dispatch/<record-correlation-id>.failure.json` with the
+ * same atomic discipline as a success artifact: 0o750 directory,
+ * exclusive-create temporary file, rename-by-link publication, cleanup on
+ * failure, and an `EEXIST` collision retry bounded by the shared
+ * correlation-attempt budget that mints a fresh record correlation id — a
+ * re-failed dispatch appends a new record rather than overwriting the old
+ * one, so both stay discoverable from their respective compact results.
+ * The returned locator carries the final record's id, which differs from
+ * the requested one exactly when a collision forced a re-mint. Fails
+ * closed (throws) when the record cannot be built or written — never
+ * truncates; wrapping that throw so it cannot mask the finalization
+ * failure it records is the caller's concern (design D4).
+ *
+ * @param payload Failure facts, validated against the strict
+ *   failure-record schema by the envelope builder.
+ * @param provenance Untrusted provenance candidate from the failed input.
+ * @param recordCorrelationID The record's identity: the dispatch's
+ *   correlation id when UUID-usable, else a freshly minted one.
+ * @param dependencies Injectable filesystem, clock, and UUID operations.
+ * @returns Locator of the published record for the result's failure_record.
+ */
+export async function persistFailureRecord(
+  payload: ReviewDispatchFailurePayload,
+  provenance: unknown,
+  recordCorrelationID: string,
+  dependencies: FinalizationDependencies,
+): Promise<FailureRecordReference> {
+  return writeFailureRecord(payload, provenance, recordCorrelationID, dependencies, 0)
+}
+
+// One atomic publication attempt. The collision attempt bounds the EEXIST
+// retry loop to the same MAX_CORRELATION_ATTEMPTS budget as success
+// artifacts (RD-FR-066: "the same bounded retry count"); it stays internal
+// so the exported contract cannot shrink the budget.
+async function writeFailureRecord(
+  payload: ReviewDispatchFailurePayload,
+  provenance: unknown,
+  recordCorrelationID: string,
+  dependencies: FinalizationDependencies,
+  collisionAttempt: number,
+): Promise<FailureRecordReference> {
+  // The envelope is validated fail-closed before the first filesystem
+  // effect, so an over-bound payload (design D3) leaves not even a freshly
+  // created artifact directory behind — unlike persistEnvelope, whose
+  // input is already schema-validated upstream of the mkdir.
+  const envelope = buildFailureRecordEnvelope(
+    payload,
+    provenance,
+    recordCorrelationID,
+    dependencies.now().toISOString(),
+  )
+  const directory = resolve(dependencies.projectRoot, DISPATCH_ARTIFACT_DIRECTORY)
+  await dependencies.mkdir(directory, { recursive: true, mode: 0o750 })
+  await dependencies.chmod(directory, 0o750)
+  const targetPath = join(directory, `${recordCorrelationID}.failure.json`)
+  let temporaryPath: string | null = null
+  let handle: ArtifactFileHandle | null = null
+  let published = false
+  try {
+    temporaryPath = join(directory, `.${recordCorrelationID}.${nextUUID(dependencies)}.tmp`)
+    handle = await dependencies.open(temporaryPath, "wx", 0o600)
+    await handle.writeFile(`${JSON.stringify(envelope, null, 2)}\n`, "utf8")
+    await handle.sync()
+    await handle.close()
+    handle = null
+    await dependencies.chmod(temporaryPath, 0o600)
+    await dependencies.link(temporaryPath, targetPath)
+    published = true
+    await dependencies.unlink(temporaryPath)
+    temporaryPath = null
+    return { correlation_id: recordCorrelationID, path: targetPath }
+  } catch (error: unknown) {
+    if (handle !== null) {
+      try {
+        await handle.close()
+      } catch {
+        // The original write failure remains the actionable persistence error.
+      }
+    }
+    try {
+      await cleanupTemporary(temporaryPath, dependencies)
+    } catch (cleanupError: unknown) {
+      throw new Error(`${errorMessage(error)}; temporary cleanup failed: ${errorMessage(cleanupError)}`)
+    }
+    if (published) {
+      return { correlation_id: recordCorrelationID, path: targetPath }
+    }
+    if (isErrno(error, "EEXIST") && collisionAttempt + 1 < MAX_CORRELATION_ATTEMPTS) {
+      // The collision mints a fresh record correlation id while the
+      // payload's dispatch identity is unchanged, so the appended record
+      // never overwrites the colliding one (design D3).
+      return writeFailureRecord(payload, provenance, nextUUID(dependencies), dependencies, collisionAttempt + 1)
+    }
+    throw error
+  }
+}
+
+/** A finalization result on one of the three failure paths (RD-FR-066). */
+type FailedFinalizationResult = FinalizeReviewDispatchResult & { readonly status: "failed" }
+
+/**
+ * Identity and provenance facts a failure record carries (RD-FR-066, design
+ * D3): the dispatch's correlation id when one was UUID-usable at failure
+ * time (null otherwise, so the record mints a fresh one), command and mode
+ * when the failed input knew them, and the untrusted provenance candidate
+ * the envelope builder projects best-effort per field.
+ */
+interface FailureRecordIdentity {
+  readonly dispatchCorrelationID: string | null
+  readonly command: ReviewDispatchPayload["command"] | undefined
+  readonly mode: ReviewDispatchPayload["mode"] | undefined
+  readonly provenance: unknown
+}
+
+/**
+ * Failure-record identity for a structurally rejected input (RD-FR-066,
+ * design D3): every fact is best-effort because the input never passed
+ * schema validation. A garbage input has no usable correlation id (null, so
+ * the record is keyed by a freshly minted one) and command and mode ride
+ * along only when the raw input carried schema-valid values — a bogus value
+ * is dropped rather than carried, because the record's payload bounds fail
+ * closed and one bad optional field must not cost the whole record.
+ *
+ * @param rawInput Untrusted finalization input the schema rejected.
+ * @returns Best-effort identity facts for the record.
+ */
+function structuralFailureIdentity(rawInput: unknown): FailureRecordIdentity {
+  const input = asRecord(rawInput)
+  const payload = asRecord(input.payload)
+  const correlationID = UUIDSchema.safeParse(payload.correlation_id)
+  const command = ReviewDispatchPayloadSchema.shape.command.safeParse(payload.command)
+  const mode = ReviewDispatchPayloadSchema.shape.mode.safeParse(payload.mode)
+  return {
+    dispatchCorrelationID: correlationID.success ? correlationID.data : null,
+    command: command.success ? command.data : undefined,
+    mode: mode.success ? mode.data : undefined,
+    provenance: input.provenance,
+  }
+}
+
+/**
+ * Failure-record identity for an input that passed schema validation — the
+ * semantic-rejection and persistence-failure paths (RD-FR-066, design D3):
+ * the dispatch correlation id is UUID-usable by construction, and command,
+ * mode, and provenance are all known from the validated input.
+ *
+ * @param input Schema-validated finalization input.
+ * @returns Complete identity facts for the record.
+ */
+function validatedFailureIdentity(input: z.output<typeof FinalizeInputSchema>): FailureRecordIdentity {
+  return {
+    dispatchCorrelationID: input.payload.correlation_id,
+    command: input.payload.command,
+    mode: input.payload.mode,
+    provenance: input.provenance,
+  }
+}
+
+/**
+ * Folds the best-effort failure-record write into one failed finalization
+ * result (RD-FR-066, designs D3 and D4). The record is keyed by the
+ * dispatch's correlation id when UUID-usable and a freshly minted id
+ * otherwise — minting inside the try keeps even a garbage injected uuid on
+ * the degradation path. A record-write failure MUST NOT mask the
+ * finalization failure it records (design D4): the result keeps
+ * `failure_record` null and gains exactly one appended
+ * `persist failure record: <message>` error, which the compact projection's
+ * byte budget treats like any other entry.
+ *
+ * @param failure The failed finalization result awaiting its record.
+ * @param identity Best-effort facts the record payload carries.
+ * @param dependencies Injectable filesystem, clock, and UUID operations.
+ * @returns The completed failure result with the record locator or the
+ *   record-write degradation folded in.
+ */
+async function completeFailedFinalization(
+  failure: FailedFinalizationResult,
+  identity: FailureRecordIdentity,
+  dependencies: FinalizationDependencies,
+): Promise<FinalizeReviewDispatchResult> {
+  try {
+    const recordCorrelationID = identity.dispatchCorrelationID ?? nextUUID(dependencies)
+    const reference = await persistFailureRecord(
+      {
+        dispatch_correlation_id: identity.dispatchCorrelationID,
+        ...(identity.command === undefined ? {} : { command: identity.command }),
+        ...(identity.mode === undefined ? {} : { mode: identity.mode }),
+        status: "failed",
+        operation_verdict: failure.operation_verdict,
+        errors: [...failure.errors],
+      },
+      identity.provenance,
+      recordCorrelationID,
+      dependencies,
+    )
+    return { ...failure, failure_record: reference }
+  } catch (error: unknown) {
+    return {
+      ...failure,
+      failure_record: null,
+      errors: [...failure.errors, `persist failure record: ${errorMessage(error)}`],
+    }
+  }
+}
+
+/**
+ * Builds the base result for an input rejected at schema validation; the
+ * best-effort failure record (RD-FR-066) is folded in by the caller.
+ */
+function structuralFailure(error: z.ZodError): FailedFinalizationResult {
   return {
     status: "failed",
     operation_verdict: "INCONCLUSIVE",
     correlation_id: null,
     artifact_path: null,
+    failure_record: null,
     review_dispatch: null,
     review_verdict: null,
     calculated_assessment: null,
@@ -2722,6 +3239,10 @@ function structuralFailure(error: z.ZodError): FinalizeReviewDispatchResult {
 
 /**
  * Closed-validates, semantically verifies, and atomically persists one finalized review dispatch.
+ * On every failure path — structural rejection, semantic rejection, or artifact
+ * persistence failure — it best-effort persists a failure record recoverable
+ * through the result's `failure_record` locator (RD-FR-066); a record-write
+ * failure degrades without masking the finalization failure (design D4).
  * @param rawInput Untrusted finalization input containing payload and envelope provenance.
  * @param dependencies Injectable filesystem, clock, UUID, and project-root operations.
  * @returns Structured dispatch and canonical decision output, or a fail-closed result.
@@ -2732,20 +3253,33 @@ export async function finalizeReviewDispatch(
 ): Promise<FinalizeReviewDispatchResult> {
   const parsed = FinalizeInputSchema.safeParse(rawInput)
   if (!parsed.success) {
-    return structuralFailure(parsed.error)
+    // A structural rejection of a garbage input has no schema-usable
+    // correlation id, so the record identity is extracted best-effort from
+    // the raw input and the record mints a fresh id when none is usable
+    // (design D3).
+    return completeFailedFinalization(
+      structuralFailure(parsed.error),
+      structuralFailureIdentity(rawInput),
+      dependencies,
+    )
   }
   const semanticErrors = validatePayloadSemantics(parsed.data.payload, parsed.data.provenance)
   if (semanticErrors.length > 0) {
-    return {
-      status: "failed",
-      operation_verdict: "INCONCLUSIVE",
-      correlation_id: parsed.data.payload.correlation_id,
-      artifact_path: null,
-      review_dispatch: null,
-      review_verdict: null,
-      calculated_assessment: null,
-      errors: semanticErrors,
-    }
+    return completeFailedFinalization(
+      {
+        status: "failed",
+        operation_verdict: "INCONCLUSIVE",
+        correlation_id: parsed.data.payload.correlation_id,
+        artifact_path: null,
+        failure_record: null,
+        review_dispatch: null,
+        review_verdict: null,
+        calculated_assessment: null,
+        errors: semanticErrors,
+      },
+      validatedFailureIdentity(parsed.data),
+      dependencies,
+    )
   }
 
   const reviewVerdict = projectReviewVerdict(parsed.data.payload)
@@ -2757,6 +3291,7 @@ export async function finalizeReviewDispatch(
       operation_verdict: persisted.envelope.payload.verdict,
       correlation_id: persisted.envelope.payload.correlation_id,
       artifact_path: persisted.path,
+      failure_record: null,
       review_dispatch: persisted.envelope,
       review_verdict: persistedVerdict,
       calculated_assessment: {
@@ -2767,20 +3302,28 @@ export async function finalizeReviewDispatch(
       errors: [],
     }
   } catch (error: unknown) {
-    return {
-      status: "failed",
-      operation_verdict: "INCONCLUSIVE",
-      correlation_id: parsed.data.payload.correlation_id,
-      artifact_path: null,
-      review_dispatch: null,
-      review_verdict: null,
-      calculated_assessment: {
-        authoritative: false,
-        payload: parsed.data.payload,
-        review_verdict: reviewVerdict,
+    return completeFailedFinalization(
+      {
+        status: "failed",
+        operation_verdict: "INCONCLUSIVE",
+        correlation_id: parsed.data.payload.correlation_id,
+        artifact_path: null,
+        failure_record: null,
+        review_dispatch: null,
+        review_verdict: null,
+        calculated_assessment: {
+          authoritative: false,
+          payload: parsed.data.payload,
+          review_verdict: reviewVerdict,
+        },
+        errors: [`persist review dispatch artifact: ${errorMessage(error)}`],
       },
-      errors: [`persist review dispatch artifact: ${errorMessage(error)}`],
-    }
+      // The same environmental cause may fail both writes (disk full,
+      // design D4); the record attempt then degrades without masking the
+      // persistence failure it was going to record.
+      validatedFailureIdentity(parsed.data),
+      dependencies,
+    )
   }
 }
 
@@ -3494,6 +4037,14 @@ export async function executeDispatchRun(
     findings: harvestedFindings,
     proposals: harvestedProposals,
     text: result.text,
+    // Finish-reason provenance (RD-FR-060): the executor reports it on
+    // success results (null when unreported; failure results never carry
+    // it). Persisted so consolidate_dispatch can re-derive the
+    // incomplete-response rule (RD-FR-059) for length-terminated runs
+    // with truncated text. Run-file only — the consolidate_dispatch
+    // dispatchRuns mapping deliberately omits it (DispatchRunSchema is
+    // strict). Older run files that predate the field remain valid.
+    finish_reason: result.finish_reason ?? null,
     read_only: options.readOnly,
     // Full resolved prompt persisted verbatim at dispatch time (design D4,
     // task 5.1 of fix-review-dispatch-recovery): redispatch_failed_runs
@@ -4063,6 +4614,148 @@ function workflowVerdictValue(
 }
 
 /**
+ * Kind-native non-approving value an incomplete run's workflow_verdict is
+ * forced to (RD-FR-059): `REQUEST CHANGES` for council and test-review,
+ * `NEEDS-CLARIFICATION` for triage, `AUTHOR-DECIDES` for feedback. Every
+ * value is inside allowedRunVerdicts() for its kind, so a forced verdict
+ * passes finalizer validation by construction, and a forced vote can
+ * never produce an approving successfulPersonaVotes entry.
+ *
+ * @param kind Workflow kind derived from the dispatch command.
+ * @returns The kind-native non-approving verdict an incomplete run carries.
+ */
+function forcedNonApprovingVerdict(kind: ReturnType<typeof workflowKind>): NonNullable<DispatchRun["workflow_verdict"]> {
+  switch (kind) {
+    case "triage":
+      return "NEEDS-CLARIFICATION"
+    case "feedback":
+      return "AUTHOR-DECIDES"
+    default:
+      return "REQUEST CHANGES"
+  }
+}
+
+/**
+ * Outcome of re-deriving the incomplete-response rule (RD-FR-059, design
+ * D2) for one persisted run at dispatch finalization.
+ */
+export interface IncompleteResponseClassification {
+  /** Run with status/error adjusted per RD-FR-059; the original when unaffected. */
+  readonly run: PersistedRunData
+  /**
+   * True when the run's workflow_verdict must be forced to the
+   * kind-native non-approving value (incomplete + accepted submissions).
+   */
+  readonly verdictForced: boolean
+  /**
+   * True when a success run with zero accepted submissions was
+   * reclassified to a retryable child_empty_response failure.
+   */
+  readonly reclassifiedToFailed: boolean
+}
+
+/**
+ * Whether a persisted run's final response is incomplete per RD-FR-059:
+ * final text whose trimmed length is zero, or a final response terminated
+ * by finish reason `length` (RD-FR-060 provenance persisted by
+ * executeDispatchRun). Post-submission aborts reclassified per RD-FR-026
+ * carry non-empty text and no finish reason, so they are never incomplete
+ * and keep their findings-derived verdict.
+ *
+ * Pure predicate over its argument (Constitution IV — Testability).
+ *
+ * @param run Persisted run record to evaluate.
+ * @returns True exactly when the run's final response is incomplete.
+ */
+export function isIncompleteFinalResponse(run: PersistedRunData): boolean {
+  return run.text.trim().length === 0 || run.finish_reason === "length"
+}
+
+/**
+ * Synthesize the retryable child_empty_response error a reclassified
+ * incomplete run carries (RD-FR-059/RD-FR-060): names the incomplete
+ * condition(s) and the model when available, so operators can see why
+ * the reviewer was failed without re-parsing the run file.
+ *
+ * @param run Incomplete run being reclassified to failed.
+ * @returns A schema-valid run error (code, message, retryable).
+ */
+function incompleteResponseError(run: PersistedRunData): z.infer<typeof RunErrorSchema> {
+  const conditions: string[] = []
+  if (run.text.trim().length === 0) {
+    conditions.push("empty final text")
+  }
+  if (run.finish_reason === "length") {
+    conditions.push("finish reason length")
+  }
+  const model = run.reported_model ?? run.model_id
+  const modelDetail = model === null ? "" : `; model=${model}`
+  return {
+    code: "child_empty_response",
+    message: `reviewer final response incomplete (${conditions.join(", ")})${modelDetail}`,
+    retryable: true,
+  }
+}
+
+/**
+ * Re-derive the incomplete-response rule for one persisted run at
+ * dispatch finalization (RD-FR-059, design D2 — defense-in-depth for
+ * executor-bypassing callers and length-terminated runs the executor
+ * returned as success):
+ *
+ * 1. `success` + incomplete + zero accepted submissions → reclassify
+ *    `failed` with a retryable child_empty_response error and
+ *    workflow_verdict null; the run is excluded from
+ *    successfulPersonaVotes and counted in run_counts.failed.
+ * 2. incomplete + accepted submissions → RD-FR-026 precedence: the run
+ *    is classified `success` (kept, or restored when the executor failed
+ *    it as child_empty_response — the executor cannot see harvested
+ *    submissions), its submissions contribute, and its verdict is forced
+ *    to the kind-native non-approving value.
+ * 3. Every other run — including post-submission aborts already
+ *    reclassified by executeDispatchRun (RD-FR-026) — passes through
+ *    unchanged: non-empty text and no finish reason mean those aborts
+ *    are never incomplete here.
+ *
+ * Accepted submissions are the run file's harvested findings and
+ * proposals — the same measure shouldReclassifyToSuccess applies at the
+ * executor boundary; submission schema validation runs later, downstream
+ * of this classification.
+ *
+ * Pure function over its argument (Constitution IV — Testability).
+ *
+ * @param run Persisted run record to classify.
+ * @returns The classified run plus the flags the finalization path needs.
+ */
+export function classifyIncompleteResponse(run: PersistedRunData): IncompleteResponseClassification {
+  const incomplete = isIncompleteFinalResponse(run)
+  const hasSubmissions = run.findings.length > 0 || run.proposals.length > 0
+
+  if (run.status === "success" && incomplete && !hasSubmissions) {
+    return {
+      run: {
+        ...run,
+        status: "failed",
+        error: incompleteResponseError(run),
+        workflow_verdict: null,
+      },
+      verdictForced: false,
+      reclassifiedToFailed: true,
+    }
+  }
+
+  if (incomplete && hasSubmissions && (run.status === "success" || run.error?.code === "child_empty_response")) {
+    return {
+      run: { ...run, status: "success", error: null, workflow_verdict: null },
+      verdictForced: true,
+      reclassifiedToFailed: false,
+    }
+  }
+
+  return { run, verdictForced: false, reclassifiedToFailed: false }
+}
+
+/**
  * Create advisories from MEDIUM and LOW findings for APPROVE WITH ADVISORIES verdicts.
  */
 function buildAdvisories(
@@ -4089,6 +4782,11 @@ function buildAdvisories(
  * counted by proposals_truncated, so no retrieval mode can hand a parent a
  * shortened lesson to persist (issue #969). Proposal fields are already
  * bounded by PayloadLessonProposalSchema (information 16,384, tag 128).
+ *
+ * Error strings carry no per-string cap either (RD-FR-066, issue #1039):
+ * a compact finalization result carries each error exactly as the
+ * finalizer produced it or drops it whole; errors_truncated counts
+ * dropped entries, never shortened ones.
  */
 export const SUMMARY_LIMITS = {
   findings: 15,
@@ -4103,7 +4801,6 @@ export const SUMMARY_LIMITS = {
   verdictReasonChars: 512,
   warningKindChars: 64,
   warningDetailChars: 256,
-  errorChars: 256,
   maxBytes: 40 * 1024,
 } as const
 
@@ -4138,6 +4835,16 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function asCount(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0
+}
+
+/**
+ * Token count for a child_empty_response warning projection (RD-FR-061):
+ * unlike asCount, a missing or non-numeric field reads as unavailable
+ * (null) rather than zero — a reported zero is meaningful (#1052's
+ * `tokens.output: 0`), so it must not be conflated with an absent count.
+ */
+function asTokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null
 }
 
 function projectSummaryFinding(
@@ -4236,6 +4943,26 @@ function projectSummaryWarning(
     case "consolidated_findings_overflow":
       detail = `kept=${asCount(record.kept_findings)} dropped=${asCount(record.dropped_findings)}`
       break
+    case "child_empty_response": {
+      // RD-FR-061: agent and run id always; finish reason and token counts
+      // only when available (a reported zero output count is meaningful —
+      // issue #1052's signature — so it is never conflated with absent).
+      const parts = [`agent=${agent}`, `run=${run}`]
+      const finish = typeof record.finish_reason === "string" && record.finish_reason.length > 0 ? record.finish_reason : null
+      if (finish !== null) {
+        parts.push(`finish=${finish}`)
+      }
+      const tokensInput = asTokenCount(record.tokens_input)
+      const tokensOutput = asTokenCount(record.tokens_output)
+      if (tokensInput !== null) {
+        parts.push(`tokens.input=${tokensInput}`)
+      }
+      if (tokensOutput !== null) {
+        parts.push(`tokens.output=${tokensOutput}`)
+      }
+      detail = parts.join(" ")
+      break
+    }
     case "empty_coverage_attestation":
       detail = `agent=${agent}`
       break
@@ -4244,6 +4971,9 @@ function projectSummaryWarning(
       break
     case "duplicate_proposal_merged":
       detail = `agent=${agent} kept=${typeof record.kept_agent === "string" ? record.kept_agent : ""}`
+      break
+    case "spec_review_state_write_failed":
+      detail = `correlation=${typeof record.correlation_id === "string" ? record.correlation_id : ""} ${typeof record.detail === "string" ? record.detail : ""}`
       break
     default:
       return null
@@ -4379,9 +5109,17 @@ export function buildFullRetrieval(
  * Build the compact finalization response (RD-FR-051). The persisted artifact
  * remains the only place the full projection (findings, advisories, plan,
  * runs) is echoed; this result carries the outcome, the scalar review verdict,
- * and the bounded observability arrays. Errors are capped like warnings
- * (entry count plus per-string length), so the post-assembly byte budget
- * below stays enforceable on error-heavy paths.
+ * and the bounded observability arrays. Errors are whole or absent
+ * (RD-FR-066): each entry is copied verbatim from the finalizer's result,
+ * the count cap stays, and errors_truncated is true only when whole entries
+ * were dropped — shortening no longer exists. The post-assembly byte budget
+ * (RD-FR-049) keeps the result strictly under 40,960 bytes by dropping
+ * trailing proposals whole first, then trailing errors whole (D2), so an
+ * error-heavy failure result stays bounded while every kept entry remains
+ * complete. The failure-record locator (RD-FR-066 D3) rides immediately
+ * after artifact_path — early keys survive host tail-truncation — and is
+ * omitted when null; errors stay the final key (RD-FR-066 amends the
+ * RD-FR-051 order), with errors_truncated among the observability flags.
  */
 export function buildCompactFinalization(
   result: FinalizeReviewDispatchResult,
@@ -4396,14 +5134,24 @@ export function buildCompactFinalization(
     .slice(0, SUMMARY_LIMITS.warnings)
     .map(projectSummaryWarning)
     .filter((warning): warning is Record<string, unknown> => warning !== null)
-  const projectedErrors = result.errors
-    .slice(0, SUMMARY_LIMITS.errors)
-    .map((error) => truncateText(error, SUMMARY_LIMITS.errorChars))
+  // Whole or absent (RD-FR-066): no per-string cap, no shortening. The
+  // slice copies the finalizer's strings verbatim and caps the entry count;
+  // dropped entries are counted by errors_truncated below.
+  const projectedErrors = result.errors.slice(0, SUMMARY_LIMITS.errors)
+  // Null until a failed finalization persists a record (RD-FR-066 D3). The
+  // nullish default reads a missing key as null so a result shape assembled
+  // without the locator cannot leak an undefined-valued failure_record key.
+  const failureRecord = result.failure_record ?? null
   const compact: Record<string, unknown> = {
     status: result.status,
     operation_verdict: result.operation_verdict,
     correlation_id: result.correlation_id,
     artifact_path: result.artifact_path,
+    // Inserted immediately after artifact_path and omitted when null
+    // (RD-FR-066): the locator is the recovery handle for exactly the
+    // failure paths where nothing else persists, so it must sit among the
+    // early keys a host tail-truncation cannot drop.
+    ...(failureRecord !== null ? { failure_record: failureRecord } : {}),
     // A persistence failure leaves review_verdict null; the calculated
     // (non-authoritative) projection still carries the decision (RD-FR-051).
     review_verdict:
@@ -4414,37 +5162,141 @@ export function buildCompactFinalization(
   }
   let proposalsTruncated = proposals.length > SUMMARY_LIMITS.proposals
   const warningsTruncated = warnings.length > SUMMARY_LIMITS.warnings
-  const errorsTruncated =
-    result.errors.length > SUMMARY_LIMITS.errors ||
-    projectedErrors.some((error) => error.truncated)
+  // Mutated by the byte-budget loop below when it drops whole error entries.
+  let errorsTruncated = result.errors.length > SUMMARY_LIMITS.errors
   const assemble = (): Record<string, unknown> => {
     const assembled: Record<string, unknown> = { ...compact }
     if (projectedProposals.length > 0) assembled.proposals = projectedProposals
     if (projectedWarnings.length > 0) assembled.warnings = projectedWarnings
     if (proposalsTruncated) assembled.proposals_truncated = true
     if (warningsTruncated) assembled.warnings_truncated = true
+    // errors_truncated rides with the other observability flags ahead of
+    // calculated_assessment so errors stays the final key of the result —
+    // RD-FR-066 amends RD-FR-051's order (the flag previously followed
+    // errors).
+    if (errorsTruncated) assembled.errors_truncated = true
     assembled.calculated_assessment = result.calculated_assessment === null
       ? null
       : { authoritative: result.calculated_assessment.authoritative }
-    assembled.errors = projectedErrors.map((error) => error.text)
-    if (errorsTruncated) assembled.errors_truncated = true
+    assembled.errors = projectedErrors
     return assembled
   }
-  // Full-length proposals (RD-FR-058) are the only entries here without a
-  // per-field cap: drop trailing proposals whole until the compact JSON is
-  // strictly under the RD-FR-049 byte budget, flagging every drop. Every
-  // other array is count- and length-capped above, so the budget holds even
-  // once the proposals are gone.
+  // Full-length proposals (RD-FR-058) drop trailing and whole — never
+  // shortened — until the compact JSON is strictly under the RD-FR-049 byte
+  // budget, flagging every drop. Error strings carry no per-string cap
+  // either (RD-FR-066): each is copied verbatim, and errors_truncated is
+  // set only by whole-entry drops. Once the proposals are exhausted the
+  // loop drops trailing errors whole (RD-FR-066 D2): proposals are
+  // recoverable from the success artifact, while errors are the diagnostic
+  // payload of exactly the failure paths where nothing else is persisted,
+  // so errors drop last. Warnings never drop here — their per-entry caps
+  // bound them by construction.
   let assembled = assemble()
-  while (
-    projectedProposals.length > 0 &&
-    byteSize(assembled) >= SUMMARY_LIMITS.maxBytes
-  ) {
-    projectedProposals.pop()
-    proposalsTruncated = true
+  while (byteSize(assembled) >= SUMMARY_LIMITS.maxBytes) {
+    if (projectedProposals.length > 0) {
+      projectedProposals.pop()
+      proposalsTruncated = true
+    } else if (projectedErrors.length > 0) {
+      projectedErrors.pop()
+      errorsTruncated = true
+    } else {
+      // Both droppable arrays are exhausted; everything left is scalar or
+      // per-entry capped, so the budget holds by construction. Nothing in
+      // the real pipeline reaches this (run_counts is schema-bounded), but
+      // the loop must terminate rather than spin on a pathological input.
+      break
+    }
     assembled = assemble()
   }
   return assembled
+}
+
+/**
+ * Machine-readable consolidate_dispatch warning: a reviewer run whose final
+ * response was incomplete — empty final text or a finish reason `length`
+ * (RD-FR-059) — was reclassified to a retryable child_empty_response failure
+ * or kept/restored successful with its verdict forced to the kind-native
+ * non-approving value. One entry per affected run, never duplicated
+ * (RD-FR-061); the finish reason and token counts ride along when available
+ * so operators see which reviewer was incomplete and why. For a run whose
+ * final text is empty this warning replaces empty_coverage_attestation (the
+ * more specific kind wins, regardless of delivery mode); the attestation
+ * advisory still fires independently for non-empty manifest-mode text. This
+ * shape is consolidate-result observability only; it MUST NOT flow into the
+ * finalization payload, whose strict schema rejects unknown top-level keys.
+ */
+interface ChildEmptyResponseWarning {
+  readonly type: "child_empty_response"
+  readonly agent: string
+  readonly run_id: string
+  /** Reported finish reason, null when unreported. */
+  readonly finish_reason: string | null
+  /** Input token count from the run's usage, null when usage is absent. */
+  readonly tokens_input: number | null
+  /** Output token count from the run's usage, null when usage is absent. */
+  readonly tokens_output: number | null
+}
+
+/**
+ * Fixed pattern the executor embeds into child_empty_response error messages
+ * (agent-executor.ts: "child returned no final text (finish reason: length);
+ * model=..."). Failure results carry no structured finish_reason field —
+ * RD-FR-060 scopes that to success results — so this recovers the reason the
+ * executor already diagnosed. Bounded to short provider finish-reason
+ * tokens; any other message shape reads as unreported.
+ */
+const ERROR_FINISH_REASON_PATTERN = /\(finish reason: ([^)]{1,64})\)/
+
+/**
+ * Finish reason for a child_empty_response warning (RD-FR-061): the run's
+ * structured finish_reason field wins when reported; otherwise, for a run
+ * the executor failed as child_empty_response, the reason is recovered from
+ * the executor's fixed error-message format. Null when neither source
+ * reports one. Takes the pre-classification run record:
+ * classifyIncompleteResponse nulls the error of a restored run, which would
+ * erase the message the executor left the reason in.
+ *
+ * Pure function over its argument (Constitution IV — Testability).
+ *
+ * @param run Run record the warning is built from (pre-classification).
+ * @returns The reported finish reason, or null when unreported.
+ */
+function warningFinishReason(run: PersistedRunData): string | null {
+  if (typeof run.finish_reason === "string" && run.finish_reason.length > 0) {
+    return run.finish_reason
+  }
+  if (run.error?.code === "child_empty_response") {
+    const match = ERROR_FINISH_REASON_PATTERN.exec(run.error.message)
+    if (match !== null) {
+      const recovered = match[1].trim()
+      if (recovered.length > 0) {
+        return recovered
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Build the child_empty_response warning for one incomplete run (RD-FR-061):
+ * names the agent and run id and carries the finish reason and token counts
+ * when available. Built from the pre-classification record so a restored run
+ * keeps the executor error message its finish reason is recovered from.
+ *
+ * Pure function over its argument (Constitution IV — Testability).
+ *
+ * @param run Run record the warning is built from (pre-classification).
+ * @returns The machine-readable warning entry.
+ */
+function childEmptyResponseWarning(run: PersistedRunData): ChildEmptyResponseWarning {
+  return {
+    type: "child_empty_response",
+    agent: run.agent,
+    run_id: run.run_id,
+    finish_reason: warningFinishReason(run),
+    tokens_input: run.usage?.tokens?.input ?? null,
+    tokens_output: run.usage?.tokens?.output ?? null,
+  }
 }
 
 /**
@@ -4517,6 +5369,23 @@ interface DuplicateProposalMergedWarning {
   readonly type: "duplicate_proposal_merged"
   readonly agent: string
   readonly kept_agent: string
+}
+
+/**
+ * Machine-readable consolidate_dispatch warning: the spec-review gate record
+ * could not be persisted to the uf.unleash progress state after the dispatch
+ * artifact was finalized (HARDEN-001, harden-spec-review-gate). The verdict
+ * is durable in the artifact store; every gate reader reconciles the two
+ * stores (get_progress heals unrecorded artifacts), so the gate cannot be
+ * bypassed through this failure — but the window is reported rather than
+ * silent. This shape is consolidate-result observability only; it MUST NOT
+ * flow into the finalization payload, whose strict schema rejects unknown
+ * top-level keys.
+ */
+interface SpecReviewStateWriteFailedWarning {
+  readonly type: "spec_review_state_write_failed"
+  readonly correlation_id: string
+  readonly detail: string
 }
 
 /**
@@ -4781,10 +5650,15 @@ export function createConsolidateDispatchTool(
       "Reads session metadata (command, mode, plan, coverage, etc.) from the file persisted by the first " +
       "dispatch_agent_run call. When provenance is provided, calls finalize_review_dispatch internally " +
       "(no LLM round-trip) and returns a compact finalization result in this key order: status, " +
-      "operation_verdict, correlation_id, artifact_path, review_verdict (scalar canonical decision or null), " +
-      "run_counts, optional proposals / warnings / proposals_truncated / warnings_truncated, " +
-      "calculated_assessment (null on validation rejection, otherwise { authoritative } — false when " +
-      "persistence failed), errors (capped at 5 strings of 256 characters, flagged by errors_truncated). " +
+      "operation_verdict, correlation_id, artifact_path, failure_record (immediately after artifact_path " +
+      "when a failed finalization persisted its failure record: { correlation_id, path }), review_verdict " +
+      "(scalar canonical decision or null), run_counts, optional proposals / warnings / " +
+      "proposals_truncated / warnings_truncated / errors_truncated, calculated_assessment (null on " +
+      "validation rejection, otherwise { authoritative } — false when persistence failed), errors. Error " +
+      "entries are complete or dropped whole: each error string is carried verbatim, the array is capped " +
+      "at 5 entries, and the byte budget drops trailing entries whole after proposals, with " +
+      "errors_truncated flagging every drop. Everything the preview drops is recoverable from the " +
+      "failure record via read_dispatch_artifact section errors. " +
       "The full findings, advisories, plan, and runs live only in the persisted " +
       "artifact at artifact_path. When provenance is omitted, detail selects the retrieval shape: " +
       "\"full\" (default) returns the finalization-ready payload with correlation_id, proposals, and warnings " +
@@ -4812,9 +5686,14 @@ export function createConsolidateDispatchTool(
       "bounded to the first 20 lines with the total issue count); valid findings exceeding the finalizer's " +
       "cardinality bounds are kept to the bounds (512 per run, 512 consolidated after deduplication) and " +
       "reported as run_findings_overflow / consolidated_findings_overflow warnings (kept and dropped counts); " +
-      "successful manifest-mode runs whose persisted final text carries a missing or empty `**Files Reviewed**:` " +
+      "successful manifest-mode runs whose persisted final text carries a missing or empty `**Files Reviewed**`: " +
       "coverage attestation are reported as empty_coverage_attestation warnings (advisory quality signal only, " +
-      "no finding and no verdict change); when " +
+      "no finding and no verdict change); a reviewer run whose final response is incomplete (empty final text or " +
+      "finish reason length) never casts an approving vote — with no accepted submissions it is failed as retryable " +
+      "child_empty_response, with accepted submissions it stays successful with a forced kind-native non-approving " +
+      "verdict — and exactly one child_empty_response warning per run names its agent, run id, finish reason, and " +
+      "token counts when available, while empty_coverage_attestation is suppressed for a run whose final text is " +
+      "empty; when " +
       "finalizing externally, submit the payload without the top-level warnings observability field. " +
       "Automatically resolves the dispatch session from prior dispatch_agent_run calls; pass correlation_id " +
       "explicitly to consolidate a dispatch started by a different session (e.g. after a restart).",
@@ -4888,6 +5767,59 @@ export function createConsolidateDispatchTool(
         runs.push(result.run)
       }
 
+      // Re-derive the incomplete-response rule (RD-FR-059, design D2)
+      // before anything else consumes run status: the executor fails
+      // empty final text at its boundary, but executor-bypassing callers
+      // and length-terminated runs with truncated text still reach this
+      // point recorded as success. Classifying here makes every
+      // downstream consumer — success scoping, attestation checks,
+      // submission validation, orphaned-submission warnings, run counts,
+      // verdicts — agree by construction:
+      //   - incomplete + zero accepted submissions → failed
+      //     child_empty_response (retryable), no vote, run_counts.failed;
+      //   - incomplete + accepted submissions → success (restored when
+      //     the executor failed it) with a forced kind-native
+      //     non-approving verdict (RD-FR-026 precedence).
+      // Post-submission aborts reclassified by executeDispatchRun
+      // (RD-FR-026) carry non-empty text and no finish reason, so they
+      // are not incomplete and keep their findings-derived verdict —
+      // RD-FR-026's rule is unchanged.
+      const forcedVerdictRunIds = new Set<string>()
+      const childEmptyResponseWarnings: ChildEmptyResponseWarning[] = []
+      const emptyResponseRunIds = new Set<string>()
+      const emptyResponseEmptyTextRunIds = new Set<string>()
+      const classifiedRuns: PersistedRunData[] = []
+      for (const run of runs) {
+        const classification = classifyIncompleteResponse(run)
+        classifiedRuns.push(classification.run)
+        if (classification.verdictForced) {
+          forcedVerdictRunIds.add(run.run_id)
+        }
+        // RD-FR-061 warning emission: every run the incomplete-response rule
+        // touched — reclassified here, verdict-forced, or already failed as
+        // child_empty_response at the executor boundary (task 1.1's guard,
+        // the same RD-FR-059 rule one layer down; those runs stay failed
+        // with no submissions to restore them) — is named by exactly one
+        // warning. The run-id set also deduplicates foreign-written run
+        // files that repeat a run id. The warning is built from the
+        // pre-classification record so a restored run keeps the executor
+        // error message its finish reason is recovered from; runs whose
+        // final text is empty are tracked separately so the attestation
+        // advisory can be suppressed for them below.
+        const failedAsEmptyResponse =
+          classification.run.status === "failed" && classification.run.error?.code === "child_empty_response"
+        if (
+          (classification.reclassifiedToFailed || classification.verdictForced || failedAsEmptyResponse) &&
+          !emptyResponseRunIds.has(run.run_id)
+        ) {
+          emptyResponseRunIds.add(run.run_id)
+          childEmptyResponseWarnings.push(childEmptyResponseWarning(run))
+          if (classification.run.text.trim().length === 0) {
+            emptyResponseEmptyTextRunIds.add(run.run_id)
+          }
+        }
+      }
+
       // Success-scoped consolidation (RD-FR-025, design D1): a child run
       // can abort AFTER its structured submissions were accepted and
       // harvested into its run file (issue #751). Submissions orphaned by
@@ -4896,7 +5828,7 @@ export function createConsolidateDispatchTool(
       // recovery path. The filter lives here, the single choke point
       // before the finalizer; the harvest keeps writing every submission
       // to the run files for the audit trail.
-      const successRuns = runs.filter((run) => run.status === "success")
+      const successRuns = classifiedRuns.filter((run) => run.status === "success")
 
       // RD-FR-035: advisory quality signal for manifest-mode coverage
       // attestations. Successful manifest-mode runs were instructed (via the
@@ -4910,6 +5842,12 @@ export function createConsolidateDispatchTool(
       // prompts carried the full diff inline), and non-success runs are out
       // of scope (their output was not trusted into the payload either).
       const attestationWarnings: EmptyCoverageAttestationWarning[] = successRuns
+        // RD-FR-061: a run whose final text is empty already carries the more
+        // specific child_empty_response warning, so the attestation advisory
+        // is suppressed for it regardless of delivery mode. Non-empty
+        // (truncated) manifest-mode text keeps the independent attestation
+        // check below.
+        .filter((run) => !emptyResponseEmptyTextRunIds.has(run.run_id))
         .filter((run) => run.manifest_mode === true)
         .filter((run) => {
           const attestation = parseCoverageAttestation(run.text)
@@ -4938,7 +5876,7 @@ export function createConsolidateDispatchTool(
       const invalidSubmissionWarnings: InvalidSubmissionsExcludedWarning[] = []
       const findingsOverflowWarnings: RunFindingsOverflowWarning[] = []
       const validatedRuns: PersistedRunData[] = []
-      for (const run of runs) {
+      for (const run of classifiedRuns) {
         if (run.status !== "success") {
           validatedRuns.push(run)
           continue
@@ -4976,6 +5914,7 @@ export function createConsolidateDispatchTool(
       // warnings array is result observability only and MUST NOT flow into
       // the finalization payload (strict schema).
       const warnings: (
+        | ChildEmptyResponseWarning
         | OrphanedSubmissionsExcludedWarning
         | EmptyCoverageAttestationWarning
         | InvalidSubmissionsExcludedWarning
@@ -4983,8 +5922,14 @@ export function createConsolidateDispatchTool(
         | ConsolidatedFindingsOverflowWarning
         | DuplicateProposalMergedWarning
         | ProposalsOverflowWarning
+        | SpecReviewStateWriteFailedWarning
       )[] = [
-        ...runs
+        // RD-FR-061 first: an incomplete reviewer is the strongest
+        // operational signal in the array, and the bounded summary
+        // projections drop trailing warnings first when the byte budget
+        // binds.
+        ...childEmptyResponseWarnings,
+        ...classifiedRuns
           .filter((run) => run.status !== "success" && (run.findings.length > 0 || run.proposals.length > 0))
           .map(
             (run): OrphanedSubmissionsExcludedWarning => ({
@@ -5082,22 +6027,37 @@ export function createConsolidateDispatchTool(
         error: run.status === "success" ? null : run.error,
         reported_model: run.reported_model,
         model_mismatch: run.model_mismatch,
-        workflow_verdict: run.status === "success" ? workflowVerdictValue(kind, runVerdict(run.findings)) : null,
+        // RD-FR-059: an incomplete run with accepted submissions keeps its
+        // success status (RD-FR-026 precedence) but its vote is forced to
+        // the kind-native non-approving value, so it can never contribute
+        // an approving vote to successfulPersonaVotes or the council
+        // verdict. Every other success run derives its verdict from its
+        // findings as before; non-success runs never vote.
+        workflow_verdict:
+          run.status !== "success"
+            ? null
+            : forcedVerdictRunIds.has(run.run_id)
+              ? forcedNonApprovingVerdict(kind)
+              : workflowVerdictValue(kind, runVerdict(run.findings)),
         // RD-FR-025: every plan run keeps its payload slot (run counts and
         // plan validation need the full run list), but non-success runs
         // emit empty findings — orphaned submissions are excluded.
         findings: run.status === "success" ? run.findings : [],
       }))
 
-      // Compute run counts.
+      // Compute run counts. Derived from the classified runs so an
+      // incomplete response with zero accepted submissions lands in
+      // `failed` (RD-FR-059) and a restored executor failure lands in
+      // `success` — the counts, the payload runs, and the finalizer's
+      // validateRunCounts recomputation agree by construction.
       const runCounts = {
-        total: runs.length,
-        success: runs.filter((r) => r.status === "success").length,
-        failed: runs.filter((r) => r.status === "failed").length,
-        skipped: runs.filter((r) => r.status === "skipped").length,
+        total: classifiedRuns.length,
+        success: classifiedRuns.filter((r) => r.status === "success").length,
+        failed: classifiedRuns.filter((r) => r.status === "failed").length,
+        skipped: classifiedRuns.filter((r) => r.status === "skipped").length,
         budget_skipped: 0,
         limit_skipped: 0,
-        cancelled: runs.filter((r) => r.status === "cancelled").length,
+        cancelled: classifiedRuns.filter((r) => r.status === "cancelled").length,
       }
 
       // Build workflow result. Derive the value from the successful runs'
@@ -5152,6 +6112,35 @@ export function createConsolidateDispatchTool(
           { payload, provenance: input.provenance },
           finalizationDependencies,
         )
+        // HARDEN-001 (harden-spec-review-gate, task 2.1): persist the
+        // spec-review verdict to the uf.unleash progress state in the same
+        // finalization step that persisted the artifact, so the gate record
+        // exists before control returns to the model. Specs mode only —
+        // code/triage/feedback reviews do not gate /uf.unleash. A write
+        // failure cannot lose the verdict (the artifact is durable and every
+        // gate reader reconciles the two stores); it is reported so the
+        // window is never silent.
+        if (sessionMetadata.mode === "specs" && result.status === "success") {
+          try {
+            appendSpecReviewIterationToState(
+              finalizationDependencies.projectRoot,
+              input.provenance.branch,
+              {
+                verdict: result.operation_verdict,
+                correlation_id: result.correlation_id ?? correlationId,
+                finding_count: consolidatedFindings.length,
+                finding_ids: specReviewFindingIds(consolidatedFindings.length),
+              },
+            )
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error)
+            warnings.push({
+              type: "spec_review_state_write_failed",
+              correlation_id: result.correlation_id ?? correlationId,
+              detail: message,
+            })
+          }
+        }
         return {
           output: JSON.stringify(
             // warnings ride along on the compact finalization wrapper only —
@@ -6306,8 +7295,8 @@ const ReadDispatchArtifactInputSchema = z
   .object({
     correlation_id: UUIDSchema.describe("correlation_id of a finalized dispatch (the compact result's correlation_id)."),
     section: z
-      .enum(["summary", "findings", "advisories", "proposals", "runs"])
-      .describe("summary for scalars and counts, or one array to page through."),
+      .enum(["summary", "findings", "advisories", "proposals", "runs", "errors"])
+      .describe("summary for scalars and counts, one array to page through, or errors — the complete failure-record array, unpaged."),
     offset: z.number().int().nonnegative().optional().describe("Entry offset to start from; pass the previous next_offset."),
   })
   .strict()
@@ -6315,6 +7304,98 @@ const ReadDispatchArtifactInputSchema = z
 /** Fail-closed read_dispatch_artifact result. */
 function artifactReadError(code: "invalid_input" | "not_found" | "invalid_artifact", message: string): Record<string, unknown> {
   return { status: "error", code, message }
+}
+
+/**
+ * One validated artifact load: the schema-valid payload, or a fail-closed
+ * RD-FR-057 error result. Generic over the payload schema so the success
+ * artifact and the failure record (RD-FR-066, design D5) share one chain.
+ */
+type ValidatedArtifact<S extends z.ZodType> =
+  | { readonly ok: true; readonly data: z.output<S> }
+  | { readonly ok: false; readonly error: Record<string, unknown> }
+
+/**
+ * Loads and validates one artifact file from the project's dispatch store
+ * (RD-FR-057, shared by the success-artifact sections and the failure
+ * record's errors section per RD-FR-066 design D5). The path is derived by
+ * the caller from a correlation ID, never caller-supplied; the file is opened
+ * with O_NOFOLLOW and O_NONBLOCK, inspected and read through the same handle,
+ * and bounded at ARTIFACT_MAX_FILE_BYTES against the live stream, so a
+ * symlink, FIFO, or same-path swap cannot redirect, stall, or oversize the
+ * read. The envelope must parse, carry the expected `artifact_type`, and pass
+ * the caller's strict payload schema.
+ * @param options.path Derived artifact path under `.uf/artifacts/dispatch/`.
+ * @param options.notFoundMessage ENOENT message; an absent file is not_found.
+ * @param options.artifactType The Hero Interface Contract artifact_type the
+ *   envelope must carry.
+ * @param options.payloadSchema Strict schema the envelope payload must pass.
+ * @returns The validated payload, or a fail-closed error result.
+ */
+async function loadValidatedArtifact<S extends z.ZodType>(options: {
+  readonly path: string
+  readonly notFoundMessage: string
+  readonly artifactType: string
+  readonly payloadSchema: S
+}): Promise<ValidatedArtifact<S>> {
+  let text: string
+  let handle: FileHandle | undefined
+  try {
+    // Inspect and read through the same handle so a same-path swap
+    // cannot redirect content between stat and read (TOCTOU).
+    // O_NOFOLLOW rejects a symlinked final component (ELOOP) and
+    // O_NONBLOCK keeps the open from blocking on a FIFO or device;
+    // both flags are feature-detected because not every platform
+    // defines them. The stat must then prove a regular file.
+    const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0)
+    handle = await open(options.path, openFlags)
+    const info = await handle.stat()
+    if (!info.isFile()) {
+      return { ok: false, error: artifactReadError("invalid_artifact", "artifact is not a regular file") }
+    }
+    if (info.size > ARTIFACT_MAX_FILE_BYTES) {
+      return { ok: false, error: artifactReadError("invalid_artifact", `artifact exceeds ${ARTIFACT_MAX_FILE_BYTES} bytes`) }
+    }
+    // Read bounded against the live stream so growth after the stat
+    // still cannot exceed the byte budget.
+    const chunks: Buffer[] = []
+    const chunk = Buffer.alloc(64 * 1024)
+    let total = 0
+    for (;;) {
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null)
+      if (bytesRead === 0) {
+        break
+      }
+      total += bytesRead
+      if (total > ARTIFACT_MAX_FILE_BYTES) {
+        return { ok: false, error: artifactReadError("invalid_artifact", `artifact exceeds ${ARTIFACT_MAX_FILE_BYTES} bytes`) }
+      }
+      chunks.push(Buffer.from(chunk.subarray(0, bytesRead)))
+    }
+    text = Buffer.concat(chunks).toString("utf8")
+  } catch (error: unknown) {
+    return isErrno(error, "ENOENT")
+      ? { ok: false, error: artifactReadError("not_found", options.notFoundMessage) }
+      : { ok: false, error: artifactReadError("invalid_artifact", `read artifact: ${errorMessage(error)}`) }
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => undefined)
+    }
+  }
+  let envelope: Record<string, unknown>
+  try {
+    envelope = asRecord(JSON.parse(text))
+  } catch (error: unknown) {
+    return { ok: false, error: artifactReadError("invalid_artifact", `parse artifact: ${errorMessage(error)}`) }
+  }
+  if (envelope.artifact_type !== options.artifactType) {
+    return { ok: false, error: artifactReadError("invalid_artifact", `artifact_type is not ${options.artifactType}`) }
+  }
+  const payload = options.payloadSchema.safeParse(envelope.payload)
+  if (!payload.success) {
+    return { ok: false, error: artifactReadError("invalid_artifact", `payload validation failed: ${formatValidationError(payload.error)}`) }
+  }
+  return { ok: true, data: payload.data }
 }
 
 /**
@@ -6329,9 +7410,18 @@ function artifactReadError(code: "invalid_input" | "not_found" | "invalid_artifa
  * ARTIFACT_PAGE_MAX_BYTES of compact JSON; runs omit their findings (each
  * finding lives once in the findings section with its run_ids) and carry a
  * finding_count instead.
+ *
+ * Section `errors` (RD-FR-066, design D5) instead reads the failed
+ * finalization's record — a distinct `review-dispatch-failure` artifact
+ * keyed by the record's own correlation id — validates it against the strict
+ * failure-record schema, and returns the complete, untruncated errors array
+ * without paging: the record exists precisely so nothing the preview's caps
+ * dropped is lost. A dispatch that finalized successfully has no record, so
+ * the section fails closed with not_found; success artifacts carry no errors
+ * by schema, making that answer authoritative rather than a probe ordering.
  * @param rawInput Untrusted tool arguments.
  * @param projectRoot Project worktree holding `.uf/artifacts/dispatch/`.
- * @returns A structured page, summary, or fail-closed error.
+ * @returns A structured page, summary, errors array, or fail-closed error.
  */
 export async function readDispatchArtifact(rawInput: unknown, projectRoot: string): Promise<Record<string, unknown>> {
   const parsed = ReadDispatchArtifactInputSchema.safeParse(rawInput)
@@ -6340,65 +7430,33 @@ export async function readDispatchArtifact(rawInput: unknown, projectRoot: strin
   }
   const { correlation_id: correlationId, section } = parsed.data
   const offset = parsed.data.offset ?? 0
-  const path = join(resolve(projectRoot, DISPATCH_ARTIFACT_DIRECTORY), `${correlationId}.json`)
-  let text: string
-  let handle: FileHandle | undefined
-  try {
-    // Inspect and read through the same handle so a same-path swap
-    // cannot redirect content between stat and read (TOCTOU).
-    // O_NOFOLLOW rejects a symlinked final component (ELOOP) and
-    // O_NONBLOCK keeps the open from blocking on a FIFO or device;
-    // both flags are feature-detected because not every platform
-    // defines them. The stat must then prove a regular file.
-    const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0)
-    handle = await open(path, openFlags)
-    const info = await handle.stat()
-    if (!info.isFile()) {
-      return artifactReadError("invalid_artifact", "artifact is not a regular file")
+  if (section === "errors") {
+    // RD-FR-066 (design D5): the errors section reads the failure record,
+    // never the success artifact. The caller's correlation id — the record's
+    // own, surfaced by the compact result's failure_record — derives the
+    // path, and the complete array returns unpaged.
+    const loaded = await loadValidatedArtifact({
+      path: join(resolve(projectRoot, DISPATCH_ARTIFACT_DIRECTORY), `${correlationId}.failure.json`),
+      notFoundMessage: `no failure record for correlation_id ${correlationId}`,
+      artifactType: REVIEW_DISPATCH_FAILURE_ARTIFACT_TYPE,
+      payloadSchema: ReviewDispatchFailurePayloadSchema,
+    })
+    if (!loaded.ok) {
+      return loaded.error
     }
-    if (info.size > ARTIFACT_MAX_FILE_BYTES) {
-      return artifactReadError("invalid_artifact", `artifact exceeds ${ARTIFACT_MAX_FILE_BYTES} bytes`)
-    }
-    // Read bounded against the live stream so growth after the stat
-    // still cannot exceed the byte budget.
-    const chunks: Buffer[] = []
-    const chunk = Buffer.alloc(64 * 1024)
-    let total = 0
-    for (;;) {
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null)
-      if (bytesRead === 0) {
-        break
-      }
-      total += bytesRead
-      if (total > ARTIFACT_MAX_FILE_BYTES) {
-        return artifactReadError("invalid_artifact", `artifact exceeds ${ARTIFACT_MAX_FILE_BYTES} bytes`)
-      }
-      chunks.push(Buffer.from(chunk.subarray(0, bytesRead)))
-    }
-    text = Buffer.concat(chunks).toString("utf8")
-  } catch (error: unknown) {
-    return isErrno(error, "ENOENT")
-      ? artifactReadError("not_found", `no finalized artifact for correlation_id ${correlationId}`)
-      : artifactReadError("invalid_artifact", `read artifact: ${errorMessage(error)}`)
-  } finally {
-    if (handle) {
-      await handle.close().catch(() => undefined)
-    }
+    const errors = loaded.data.errors
+    return { status: "ok", correlation_id: correlationId, section, total: errors.length, errors }
   }
-  let envelope: Record<string, unknown>
-  try {
-    envelope = asRecord(JSON.parse(text))
-  } catch (error: unknown) {
-    return artifactReadError("invalid_artifact", `parse artifact: ${errorMessage(error)}`)
+  const loaded = await loadValidatedArtifact({
+    path: join(resolve(projectRoot, DISPATCH_ARTIFACT_DIRECTORY), `${correlationId}.json`),
+    notFoundMessage: `no finalized artifact for correlation_id ${correlationId}`,
+    artifactType: REVIEW_DISPATCH_ARTIFACT_TYPE,
+    payloadSchema: ReviewDispatchPayloadSchema,
+  })
+  if (!loaded.ok) {
+    return loaded.error
   }
-  if (envelope.artifact_type !== REVIEW_DISPATCH_ARTIFACT_TYPE) {
-    return artifactReadError("invalid_artifact", "artifact_type is not review-dispatch")
-  }
-  const payload = ReviewDispatchPayloadSchema.safeParse(envelope.payload)
-  if (!payload.success) {
-    return artifactReadError("invalid_artifact", `payload validation failed: ${formatValidationError(payload.error)}`)
-  }
-  const data = payload.data
+  const data = loaded.data
   const proposals = data.proposals ?? []
   if (section === "summary") {
     return {
@@ -6461,7 +7519,11 @@ function createReadDispatchArtifactTool(projectRoot: string): ReturnType<typeof 
       "the entry counts of findings, advisories, proposals, and runs. section \"findings\", \"advisories\", " +
       "\"proposals\", or \"runs\" returns { total, offset, entries, next_offset } with full, untruncated entries " +
       "under 40,960 bytes of compact JSON per page (at least one entry); call again with offset: next_offset " +
-      "until next_offset is null. runs entries omit findings and carry finding_count. Errors return " +
+      "until next_offset is null. runs entries omit findings and carry finding_count. section \"errors\" " +
+      "instead reads the failure record a failed finalization persisted (derived from the correlation id " +
+      "as <correlation_id>.failure.json) and returns { status: \"ok\", correlation_id, section, total, " +
+      "errors } with the complete, untruncated errors array — no paging; a dispatch that finalized " +
+      "successfully has no failure record, so the section fails closed with not_found. Errors return " +
       "{ status: \"error\", code: invalid_input | not_found | invalid_artifact, message }; fail closed on any error.",
     args: ReadDispatchArtifactInputSchema.shape,
     async execute(args): Promise<{ readonly output: string }> {
@@ -6508,6 +7570,73 @@ async function resolveTimeoutLimits(deps: {
  * @param projectRoot Absolute project worktree path.
  * @returns Aggregate output with run counts, findings, proposals, and warnings.
  */
+/**
+ * HARDEN-003 (harden-spec-review-gate, task 4.1): guard a specs-mode
+ * dispatch against re-rolling a recorded spec-review iteration. The gate
+ * record for the dispatch's head branch is read reconciled (crash-window
+ * artifacts heal here, exactly as every gate consumer does), and the
+ * dispatch is refused while the latest recorded iteration still stands
+ * undischarged — an undecided REQUEST CHANGES the human has not
+ * adjudicated, or one held by a pause decision — naming the recorded
+ * iteration and its verdict. The iteration cap is enforced here too: the
+ * initial review plus SPEC_REVIEW_ITERATION_CAP fix iterations may
+ * dispatch; a would-be iteration beyond that is refused so a persistent
+ * REQUEST CHANGES exits through the spec-review paused path instead of
+ * re-rolling. A decided or approving latest iteration — or no record at
+ * all — proceeds: the next iteration number is fresh, so its verdict
+ * cannot collide with a sealed one. Non-specs modes never consult the
+ * record; a specs dispatch whose input context carries no head branch
+ * (issue-kind) cannot be keyed and proceeds — the checkpoint gate
+ * (HARDEN-002) still holds the pipeline.
+ *
+ * @param projectRoot Absolute project worktree path.
+ * @param mode Dispatch mode; only "specs" consults the gate record.
+ * @param headRef Head branch the dispatch reviews (state key, sanitized by the reader).
+ * @returns The refusal message, or null when the dispatch may proceed.
+ */
+export function specReviewDispatchGuard(
+  projectRoot: string,
+  mode: string,
+  headRef: string | undefined,
+): { message: string } | null {
+  if (mode !== "specs") return null
+  if (headRef === undefined || headRef.length === 0) return null
+  const record = readSpecReviewGateRecord(projectRoot, headRef)
+  if (record === null) return null
+  const status = evaluateSpecReviewGate(record)
+  if (status.kind === "missing_decisions") {
+    return {
+      message:
+        `iteration_already_recorded: spec-review iteration ${status.iteration} ` +
+        `(${status.verdict}) is recorded with undecided findings ` +
+        `[${status.undecided.join(", ")}]; record per-finding decisions via ` +
+        "the checkpoint spec_review_decisions argument before dispatching " +
+        "the next iteration",
+    }
+  }
+  if (status.kind === "paused") {
+    return {
+      message:
+        `iteration_already_recorded: spec-review iteration ${status.iteration} ` +
+        `(${status.verdict}) is held by a pause decision on findings ` +
+        `[${status.paused.join(", ")}]; exit through the spec-review paused ` +
+        "path before dispatching again",
+    }
+  }
+  const nextIteration = nextSpecReviewIteration(record)
+  if (nextIteration > SPEC_REVIEW_ITERATION_CAP + 1) {
+    return {
+      message:
+        `spec_review_iteration_cap_exceeded: the dispatch would start ` +
+        `iteration ${nextIteration}, beyond the maximum of ` +
+        `${SPEC_REVIEW_ITERATION_CAP + 1} (initial review plus ` +
+        `${SPEC_REVIEW_ITERATION_CAP} fix iterations); a persistent REQUEST ` +
+        "CHANGES must exit through the spec-review paused path",
+    }
+  }
+  return null
+}
+
 async function dispatchReviewRuns(
   rawInput: unknown,
   context: ToolContext,
@@ -6532,6 +7661,32 @@ async function dispatchReviewRuns(
 
   const input = parsed.data
   const warnings: string[] = []
+
+  // HARDEN-003 (harden-spec-review-gate, task 4.1): a specs-mode dispatch
+  // is refused while the latest recorded spec-review iteration stands
+  // undischarged (undecided or paused) or the iteration cap would be
+  // exceeded — checked before correlation minting so a refused dispatch
+  // leaves no dispatch session behind and the previous session's map entry
+  // stays intact.
+  const inputContext = input.session_metadata.input_context
+  const headRef =
+    inputContext.kind === "local" || inputContext.kind === "pr"
+      ? inputContext.head_ref
+      : undefined
+  const specReviewRefusal = specReviewDispatchGuard(projectRoot, input.mode, headRef)
+  if (specReviewRefusal !== null) {
+    return {
+      status: "error",
+      runs_completed: 0,
+      runs_failed: 0,
+      runs_skipped: 0,
+      findings: [],
+      proposals: [],
+      warnings: [],
+      message: specReviewRefusal.message,
+      retryable: false,
+    }
+  }
 
   // Design D1 (fix-review-dispatch-correlation-release, issue #794): every
   // aggregate dispatch invocation owns a freshly minted correlation ID, so a
@@ -6676,6 +7831,11 @@ async function dispatchReviewRuns(
   let cumulativeCostUsd = 0
   let budgetExceeded = false
   let isFirstRun = true
+  // RD-FR-065 (design D4): the first run-failure cause in batch order — a
+  // fulfilled failure's `<code>: <message>` or a rejection reason — set
+  // once so later failures cannot displace it, then folded into the
+  // all-failed aggregate message below.
+  let firstRunFailureCause: string | null = null
 
   // Split included entries into batches of max_parallel_runs (FR-005).
   const batches: (typeof includedEntries)[] = []
@@ -6748,13 +7908,29 @@ async function dispatchReviewRuns(
 
     const results = await Promise.allSettled(batchPromises)
 
-    for (const result of results) {
+    // RD-FR-065 (design D3): capture every failed run's cause into
+    // warnings. allSettled preserves input order, so each settled result
+    // zips with the batch entry that produced it — the warning's agent
+    // and sequence come from the entry, not the result. The
+    // fulfilled-but-failed branch covers pre-execution early exits
+    // (tier_model_unavailable, host_model_structural,
+    // host_model_unavailable, unknown_agent) whose errors previously
+    // never reached warnings; rejected batch promises keep the existing
+    // `run rejected:` warning.
+    for (const [resultIndex, result] of results.entries()) {
+      const entry = batch[resultIndex]
       if (result.status === "fulfilled") {
         const runResult = result.value
         if (runResult.error === null) {
           runsCompleted++
         } else {
           runsFailed++
+          warnings.push(
+            `run failed: ${entry.agent}/${entry.sequence}: ${runResult.error.code}: ${runResult.error.message}`,
+          )
+          if (firstRunFailureCause === null) {
+            firstRunFailureCause = `${runResult.error.code}: ${runResult.error.message}`
+          }
         }
         // Track cost for budget checking.
         if (runResult.usage?.cost_usd != null) {
@@ -6762,7 +7938,11 @@ async function dispatchReviewRuns(
         }
       } else {
         runsFailed++
-        warnings.push(`run rejected: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`)
+        const rejectionReason = result.reason instanceof Error ? result.reason.message : String(result.reason)
+        warnings.push(`run rejected: ${rejectionReason}`)
+        if (firstRunFailureCause === null) {
+          firstRunFailureCause = rejectionReason
+        }
       }
     }
 
@@ -6795,7 +7975,19 @@ async function dispatchReviewRuns(
     allProposals.push(...result.run.proposals)
   }
 
-  await settleOperationRecord(correlationId, operation, runsFailed > 0 && runsCompleted === 0 ? "error" : "ok", {
+  // RD-FR-065 (design D4): an all-failed dispatch — every dispatched run
+  // failed, none completed — folds its first run-failure cause into the
+  // aggregate `message`, first-cause precedence over warnings[0] so an
+  // earlier-phase warning (sibling evidence, limits degradation) cannot
+  // displace a run cause; dispatchSummaryLine renders it under the #946
+  // contract unchanged. Partial failure sets no message — causes stay
+  // visible through runs_failed and warnings. No aggregate `retryable`:
+  // a mixed failure set has no honest single value, and the sanctioned
+  // recovery paths (caller re-invocation after remediation, DR-FR-002
+  // redispatch where run files exist) do not need it.
+  const allRunsFailed = runsFailed > 0 && runsCompleted === 0
+
+  await settleOperationRecord(correlationId, operation, allRunsFailed ? "error" : "ok", {
     total: input.plan_entries.length,
     success: runsCompleted,
     failed: runsFailed,
@@ -6805,7 +7997,7 @@ async function dispatchReviewRuns(
     cancelled: 0,
   })
   return {
-    status: runsFailed > 0 && runsCompleted === 0 ? "error" : "ok",
+    status: allRunsFailed ? "error" : "ok",
     // D3: report the invocation's minted correlation — the same local the
     // findings collection above read, so the reported identity always
     // matches the session that was actually collected.
@@ -6816,6 +8008,7 @@ async function dispatchReviewRuns(
     findings: allFindings,
     proposals: allProposals,
     warnings,
+    ...(allRunsFailed ? { message: firstRunFailureCause ?? warnings[0] } : {}),
   }
 }
 
@@ -6826,7 +8019,7 @@ async function dispatchReviewRuns(
  * @param projectRoot Absolute project worktree path.
  * @returns An OpenCode tool definition.
  */
-function createDispatchReviewRunsTool(
+export function createDispatchReviewRunsTool(
   deps: DispatchAgentRunDependencies,
   siblingDeps: SiblingAcquisitionDependencies,
   projectRoot: string,
@@ -6840,7 +8033,8 @@ function createDispatchReviewRunsTool(
       "Capture the correlation_id this tool reports (in the one-line summary and machine-readable metadata) " +
       "and pass it as correlation_id on every subsequent consolidate_dispatch call in the same workflow. " +
       "An error summary also ends with \" — error: <message> (retryable: <bool>)\", the failure message " +
-      "collapsed to one line and cut to at most 512 characters including the ellipsis. Its proposals count is " +
+      "collapsed to one line and cut to at most 512 characters including the ellipsis; all-failed dispatches " +
+      "report the first run-failure cause as their message. Its proposals count is " +
       "taken before consolidate_dispatch merges near-identical proposals, so the artifact may hold fewer.",
     args: DispatchReviewRunsInputSchema.shape,
     async execute(
@@ -8554,31 +9748,36 @@ interface FetchPrReviewContextOutput {
 }
 
 /**
- * Build the Error for a failed `gh` invocation, annotated with a structured
- * `ghCode` property for classifyError.
+ * Build the Error for a failed `gh` invocation, annotated with the
+ * structured `ghCode` and `retryable` properties for classifyError.
  *
- * Detects gh-reported timeouts and GitHub API rate limits from stderr (plus
- * gh's rate-limit exit code 4); every other failure annotates `api_error`.
- * Shared by runGhCommand's non-zero-exit throw and fetch_pr_checks'
- * exit-code-tolerant classification of stdout that carries no check-status
- * data, so both paths produce identically classified errors.
+ * Classification delegates to the shared `classifyGhFailure` table
+ * (`../../lib/gh-error.ts`) so this plugin and the uf-workflow
+ * feedback tools report identical codes for identical failures
+ * (FRR-FR-001, issue #1023 MEDIUM 3). Semantics: stderr text keys
+ * (timeout, rate limit, authentication) first; gh's documented
+ * exit code 4 ("a command requires authentication") as the fallback
+ * authentication signal. Shared by runGhCommand's non-zero-exit
+ * throw and fetch_pr_checks' exit-code-tolerant classification of
+ * stdout that carries no check-status data, so both paths produce
+ * identically classified errors.
  *
  * @param stderr The gh process's stderr text.
  * @param exitCode The gh process's exit code.
- * @returns An Error whose `ghCode` property classifies the failure.
+ * @returns An Error whose `ghCode` and `retryable` properties classify the failure.
  */
-function ghFailureError(stderr: string, exitCode: number): Error & { ghCode: string } {
-  const lower = stderr.toLowerCase()
-  // Detect gh-reported timeout messages (AbortSignal timeouts reject the
-  // stream read before exit-code handling).
-  if (lower.includes("timed out") || lower.includes("timeout")) {
-    return Object.assign(new Error(`gh CLI timed out: ${stderr.trim()}`), { ghCode: "timeout" })
-  }
-  // Detect rate limiting from GitHub API.
-  if (lower.includes("rate limit") || lower.includes("api rate limit exceeded") || exitCode === 4) {
-    return Object.assign(new Error(`GitHub API rate limited: ${stderr.trim()}`), { ghCode: "rate_limited" })
-  }
-  return Object.assign(new Error(`gh CLI failed (exit ${exitCode}): ${stderr.trim()}`), { ghCode: "api_error" })
+function ghFailureError(stderr: string, exitCode: number): Error & { ghCode: string; retryable: boolean } {
+  const { code, retryable } = classifyGhFailure({ stderr, exitCode })
+  const detail = stderr.trim()
+  const message =
+    code === "timeout"
+      ? `gh CLI timed out: ${detail}`
+      : code === "rate_limited"
+        ? `GitHub API rate limited: ${detail}`
+        : code === "gh_auth_failed"
+          ? `gh CLI is not authenticated (exit ${exitCode}): ${detail}`
+          : `gh CLI failed (exit ${exitCode}): ${detail}`
+  return Object.assign(new Error(message), { ghCode: code, retryable })
 }
 
 /**
@@ -8625,11 +9824,20 @@ function classifyError(error: unknown, fallbackCode: string, fallbackMessage: st
     return { error: true, code: "timeout", message: "gh CLI call timed out", retryable: true }
   }
   if (error instanceof Error) {
-    const ghCode = (error as Error & { ghCode?: string }).ghCode
-    if (ghCode === "timeout") return { error: true, code: "timeout", message: error.message, retryable: true }
-    if (ghCode === "rate_limited")
-      return { error: true, code: "rate_limited", message: error.message, retryable: true }
-    return { error: true, code: ghCode ?? fallbackCode, message: error.message, retryable: false }
+    const annotated = error as Error & { ghCode?: string; retryable?: boolean }
+    if (annotated.ghCode !== undefined) {
+      // Retryability travels with the shared classification
+      // (ghFailureError annotates both from classifyGhFailure), so
+      // a code added to the shared table keeps its retryability
+      // here without further edits.
+      return {
+        error: true,
+        code: annotated.ghCode,
+        message: error.message,
+        retryable: annotated.retryable ?? false,
+      }
+    }
+    return { error: true, code: fallbackCode, message: error.message, retryable: false }
   }
   return { error: true, code: fallbackCode, message: fallbackMessage, retryable: false }
 }
@@ -9414,6 +10622,8 @@ export interface ReviewModeReview {
   readonly commit_id: string
   readonly submitted_at: string
   readonly body: string
+  /** Present on the review object; absent when the fetch omits it. */
+  readonly html_url?: string
 }
 
 /** An inline comment as `GET /pulls/{n}/comments` returns it (fields used here). */
@@ -9449,6 +10659,23 @@ export interface PriorFinding {
   readonly line: number | null
   /** `UNKNOWN` when the comment carries no severity marker; it counts as HIGH. */
   readonly severity: "CRITICAL" | "HIGH" | "UNKNOWN"
+}
+
+/** Extract a review's CRITICAL, HIGH, and unlabelled inline findings. */
+function extractPriorFindings(reviewId: number, comments: readonly ReviewModeComment[]): PriorFinding[] {
+  const findings: PriorFinding[] = []
+  for (const comment of comments) {
+    if (comment.review_id !== reviewId) continue
+    const severity = FINDING_SEVERITY_PATTERN.exec(comment.body)?.[1]
+    if (severity === "MEDIUM" || severity === "LOW") continue
+    findings.push({
+      comment_id: comment.id,
+      path: comment.path,
+      line: comment.line,
+      severity: severity === "HIGH" || severity === "CRITICAL" ? severity : "UNKNOWN",
+    })
+  }
+  return findings
 }
 
 export interface ReviewModeDecision {
@@ -9512,17 +10739,7 @@ export function decideReviewMode(input: ReviewModeInput): ReviewModeDecision {
   if (input.checkBuckets === null) return full("the PR checks could not be read", delta)
   if (input.checkBuckets.includes("fail")) return full("a check is failing", delta)
 
-  const priorFindings: PriorFinding[] = []
-  for (const comment of priorComments) {
-    const severity = FINDING_SEVERITY_PATTERN.exec(comment.body)?.[1]
-    if (severity === "MEDIUM" || severity === "LOW") continue
-    priorFindings.push({
-      comment_id: comment.id,
-      path: comment.path,
-      line: comment.line,
-      severity: severity === "HIGH" || severity === "CRITICAL" ? severity : "UNKNOWN",
-    })
-  }
+  const priorFindings = extractPriorFindings(prior.id, input.comments)
 
   return {
     mode: "light",
@@ -9693,6 +10910,210 @@ function createResolveReviewModeTool(): ReturnType<typeof tool> {
         return { output: JSON.stringify(result, null, 2) }
       }
       const result = await resolveReviewMode(parsed.data.pr_number)
+      return { output: JSON.stringify(result, null, 2) }
+    },
+  })
+}
+
+// ── assess_prior_review_staleness ────────────────────────────
+
+/** Maps a review event this run would post to its standing review state. */
+const VERDICT_STATE_MAP: Readonly<Record<string, string>> = {
+  APPROVE: "APPROVED",
+  REQUEST_CHANGES: "CHANGES_REQUESTED",
+  COMMENT: "COMMENTED",
+}
+
+/**
+ * Review states that are not standing feedback. PENDING reviews are drafts;
+ * DISMISSED approvals no longer count. `decideReviewMode` deliberately keeps
+ * dismissed reviews (branch rules dismiss stale approvals on push); this
+ * assessment only routes on reviews that currently stand.
+ */
+const NON_STANDING_REVIEW_STATES: ReadonlySet<string> = new Set(["PENDING", "DISMISSED"])
+
+/** The standing-review fields the Step 8a duplicate gate consumes. */
+export interface PriorReviewSummary {
+  readonly id: number
+  readonly html_url: string
+  readonly state: string
+  readonly commit_id: string
+  readonly submitted_at: string
+}
+
+/** Result of the Step 8a staleness assessment. */
+export interface StalenessAssessment {
+  readonly head_sha: string
+  readonly verdict: string
+  readonly matched_state: string
+  readonly same_verdict_review: PriorReviewSummary | null
+  readonly different_verdict_review: PriorReviewSummary | null
+  readonly commit_id_matches_head: boolean
+  readonly prior_findings: readonly PriorFinding[]
+}
+
+/** Inputs of the pure staleness assessment. */
+export interface StalenessInput {
+  readonly headSha: string
+  readonly viewer: string
+  readonly verdict: string
+  readonly reviews: readonly ReviewModeReview[]
+  readonly comments: readonly ReviewModeComment[]
+}
+
+/**
+ * Select the viewer's latest standing reviews (same verdict and different
+ * verdict) and compare the same-verdict review's commit with the frozen head
+ * SHA (review-pr stale-duplicate check, issue #1055). The finding-set
+ * materiality comparison stays with the calling command: it is judgment,
+ * not mechanism. Review and comment text is untrusted; it is only matched
+ * against severity markers, never interpreted.
+ */
+export function assessPriorReviewStaleness(input: StalenessInput): StalenessAssessment {
+  const viewer = input.viewer.toLowerCase()
+  const matchedState = VERDICT_STATE_MAP[input.verdict] ?? input.verdict
+  const standing = [...input.reviews]
+    .filter((review) => review.user.toLowerCase() === viewer)
+    .filter((review) => !NON_STANDING_REVIEW_STATES.has(review.state))
+    .sort((a, b) => a.submitted_at.localeCompare(b.submitted_at))
+  const toSummary = (review: ReviewModeReview): PriorReviewSummary => ({
+    id: review.id,
+    html_url: review.html_url ?? "",
+    state: review.state,
+    commit_id: review.commit_id,
+    submitted_at: review.submitted_at,
+  })
+  const same = standing.filter((review) => review.state === matchedState).at(-1) ?? null
+  const different = standing.filter((review) => review.state !== matchedState).at(-1) ?? null
+  return {
+    head_sha: input.headSha,
+    verdict: input.verdict,
+    matched_state: matchedState,
+    same_verdict_review: same === null ? null : toSummary(same),
+    different_verdict_review: different === null ? null : toSummary(different),
+    commit_id_matches_head: same !== null && same.commit_id === input.headSha,
+    prior_findings: same === null ? [] : extractPriorFindings(same.id, input.comments),
+  }
+}
+
+const AssessPriorReviewStalenessInputSchema = z
+  .object({
+    pr_number: z.number().int().min(1).max(999_999),
+    verdict: z.enum(["APPROVE", "REQUEST_CHANGES", "COMMENT"]),
+    head_sha: z.string().regex(/^[0-9a-f]{40}$/),
+  })
+  .strict()
+
+/**
+ * Gather the assessment's inputs with gh. The head SHA comes from the
+ * caller's frozen context, never from the live PR. Only a missing PR,
+ * an unreadable viewer, or unreadable reviews are errors.
+ */
+async function assessPriorReviewStalenessForPr(
+  prNumber: number,
+  verdict: string,
+  headSha: string,
+): Promise<(StalenessAssessment & { readonly pr_number: number }) | FetchContextError> {
+  try {
+    await runGhCommand(["auth", "status"])
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : "gh auth status failed"
+    return { error: true, code: "gh_auth_failed", message, retryable: false }
+  }
+
+  let repository: string
+  try {
+    const meta = JSON.parse(await runGhCommand(["pr", "view", String(prNumber), "--json", "url"])) as {
+      url?: string
+    }
+    repository = deriveBaseRepository(meta.url ?? "") ?? ""
+  } catch (error: unknown) {
+    return classifyError(error, "pr_not_found", `Failed to read PR #${prNumber}`)
+  }
+  if (repository === "") {
+    return { error: true, code: "api_error", message: `PR #${prNumber} returned no repository`, retryable: false }
+  }
+
+  const read = async (args: readonly string[]): Promise<string | null> => {
+    try {
+      return await runGhCommand(args)
+    } catch {
+      return null
+    }
+  }
+
+  const viewer = ((await read(["api", "user", "--jq", ".login"])) ?? "").trim()
+  if (viewer === "") {
+    return { error: true, code: "api_error", message: "the current user could not be read", retryable: false }
+  }
+  const reviewPages = flattenPages((await read(["api", `repos/${repository}/pulls/${prNumber}/reviews`, "--paginate", "--slurp"])) ?? "")
+  const commentPages = flattenPages((await read(["api", `repos/${repository}/pulls/${prNumber}/comments`, "--paginate", "--slurp"])) ?? "")
+  if (reviewPages === null || commentPages === null) {
+    return { error: true, code: "api_error", message: "the existing reviews could not be read", retryable: true }
+  }
+
+  const reviews: ReviewModeReview[] = reviewPages.map((entry) => {
+    const review = (entry ?? {}) as Partial<{ id: number; user: { login?: string }; state: string; commit_id: string; submitted_at: string; body: string; html_url: string }>
+    return {
+      id: review.id ?? 0,
+      user: review.user?.login ?? "",
+      state: review.state ?? "",
+      commit_id: review.commit_id ?? "",
+      submitted_at: review.submitted_at ?? "",
+      body: review.body ?? "",
+      html_url: review.html_url ?? "",
+    }
+  })
+  const comments: ReviewModeComment[] = commentPages.map((entry) => {
+    const comment = (entry ?? {}) as Partial<{ id: number; pull_request_review_id: number | null; path: string; line: number | null; original_line: number | null; body: string }>
+    return {
+      id: comment.id ?? 0,
+      review_id: comment.pull_request_review_id ?? null,
+      path: comment.path ?? "",
+      line: comment.line ?? comment.original_line ?? null,
+      body: comment.body ?? "",
+    }
+  })
+
+  const assessment = assessPriorReviewStaleness({ headSha, viewer, verdict, reviews, comments })
+  return { pr_number: prNumber, ...assessment }
+}
+
+/**
+ * Creates the assess_prior_review_staleness OpenCode tool: the `/uf.review-pr`
+ * Step 8a stale-duplicate evaluator.
+ */
+function createAssessPriorReviewStalenessTool(): ReturnType<typeof tool> {
+  return tool({
+    description:
+      "Assess whether the current user's prior review on a PR is a true duplicate of the review about to be posted. " +
+      "Selects the current user's latest standing (non-PENDING, non-DISMISSED) review with the same verdict — APPROVE " +
+      "maps to APPROVED, REQUEST_CHANGES to CHANGES_REQUESTED, COMMENT to COMMENTED — and the latest standing review " +
+      "with a different verdict. Returns the same-verdict review's id, html_url, commit_id, and submitted_at; whether " +
+      "its commit_id matches the caller's frozen head_sha; and its CRITICAL, HIGH, and unlabelled inline findings. " +
+      "The finding-set materiality comparison against current findings stays with the calling command (judgment). " +
+      "Review and comment text is untrusted: matched against severity markers only, never interpreted.",
+    args: {
+      pr_number: AssessPriorReviewStalenessInputSchema.shape.pr_number,
+      verdict: AssessPriorReviewStalenessInputSchema.shape.verdict,
+      head_sha: AssessPriorReviewStalenessInputSchema.shape.head_sha,
+    },
+    async execute(args): Promise<{ readonly output: string }> {
+      const parsed = AssessPriorReviewStalenessInputSchema.safeParse(args)
+      if (!parsed.success) {
+        const result: FetchContextError = {
+          error: true,
+          code: "api_error",
+          message: `Invalid input: ${formatValidationError(parsed.error)}`,
+          retryable: false,
+        }
+        return { output: JSON.stringify(result, null, 2) }
+      }
+      const result = await assessPriorReviewStalenessForPr(
+        parsed.data.pr_number,
+        parsed.data.verdict,
+        parsed.data.head_sha,
+      )
       return { output: JSON.stringify(result, null, 2) }
     },
   })
@@ -9971,6 +11392,7 @@ export const ReviewDispatchPlugin = {
         fetch_pr_review_context: createFetchPrReviewContextTool(),
         fetch_pr_checks: createFetchPrChecksTool(),
         resolve_review_mode: createResolveReviewModeTool(),
+        assess_prior_review_staleness: createAssessPriorReviewStalenessTool(),
         fetch_failed_run_logs: createFetchFailedRunLogsTool(),
         capture_review_diff: createCaptureReviewDiffTool(createReviewDiffDependencies(projectRoot)),
       },

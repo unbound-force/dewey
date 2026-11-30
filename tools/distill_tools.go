@@ -322,7 +322,7 @@ type distillThemeSummary struct {
 // way: the scope tool exits no-op before grouping (and records no run),
 // so reaching this tool with nothing to group means the pipeline was
 // driven out of order.
-func (d *Distill) GroupLearners(ctx context.Context, _ *mcp.CallToolRequest, input DistillGroupInput) (*mcp.CallToolResult, any, error) {
+func (d *Distill) GroupLearners(ctx context.Context, req *mcp.CallToolRequest, input DistillGroupInput) (*mcp.CallToolResult, any, error) {
 	if d.vaultPath == "" {
 		return errorResult("group_learners: vault path is not configured"), nil, nil
 	}
@@ -353,7 +353,12 @@ func (d *Distill) GroupLearners(ctx context.Context, _ *mcp.CallToolRequest, inp
 	grouping := ReadDistillGroupingConfig(filepath.Join(d.vaultPath, deweyWorkspaceDir))
 	opts := GroupOptions{Embedder: d.embedder}
 	grouping.apply(&opts)
-	themes, deferred := DeferSmallThemes(GroupLearners(ctx, groupInput, opts), grouping.MinThemeSize)
+	// Embedding a large scope takes minutes; the heartbeat keeps a client
+	// that resets its timeout on progress from cancelling the call.
+	prog := newProgressReporter(ctx, req, fmt.Sprintf("group_learners: grouping %d learnings", len(inScope)))
+	grouped := GroupLearners(ctx, groupInput, opts)
+	prog.close()
+	themes, deferred := DeferSmallThemes(grouped, grouping.MinThemeSize)
 	if input.RunID == "" {
 		payload := distillGroupResult{
 			Themes:              themes,
@@ -475,7 +480,7 @@ type distillRollingPRResult struct {
 // after each theme, so a run that is cancelled (an MCP timeout) or
 // fails part-way still records the themes it finished, with status
 // incomplete.
-func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input DistillRollingPRInput) (*mcp.CallToolResult, any, error) {
+func (d *Distill) RollingPR(ctx context.Context, req *mcp.CallToolRequest, input DistillRollingPRInput) (*mcp.CallToolResult, any, error) {
 	if d.vaultPath == "" {
 		return errorResult("rolling_pr: vault path is not configured"), nil, nil
 	}
@@ -508,6 +513,12 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
+	// One PR per theme takes tens of seconds, so a large run outlasts a
+	// client's request timeout; progress after each theme (and the
+	// heartbeat between) keeps a client that resets its timeout on
+	// progress from cancelling the call partway.
+	prog := newProgressReporter(ctx, req, fmt.Sprintf("rolling_pr: %d themes", len(themes)))
+	defer prog.close()
 	// The run options default to the production runners; injected
 	// seams (tests) forward through unchanged.
 	opts := RollingPROptions{VaultDir: d.vaultPath, GitRunner: d.gitRunner, GhRunner: d.ghRunner}
@@ -541,7 +552,12 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 	if err != nil {
 		return errorResult(fmt.Sprintf("rolling_pr: record run artifact: %v", err)), nil, nil
 	}
-	prInput.OnThemeDone = rec.themeDone
+	finished := 0
+	prInput.OnThemeDone = func(r RollingPRResult) {
+		rec.themeDone(r)
+		finished++
+		prog.step(fmt.Sprintf("rolling_pr: %d/%d themes done (%s: %s)", finished, len(themes), r.Theme, r.State))
+	}
 	results, runErr := ManageRollingPRs(ctx, opts, prInput)
 	if err := rec.finish(runErr); err != nil {
 		return errorResult(fmt.Sprintf("rolling_pr: record run artifact %s: %v", artifact, err)), nil, nil

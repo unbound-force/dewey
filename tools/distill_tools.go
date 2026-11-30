@@ -495,11 +495,8 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 		themes = state.Grouping.Themes
 		deferred = state.Grouping.Deferred
 	}
-	if len(themes) == 0 && len(deferred) > 0 {
-		return d.deferredNoOp(input, deferred)
-	}
 	if len(themes) == 0 {
-		return errorResult("rolling_pr: no themes — pass the run_id group_learners recorded its themes to; an empty grouping has no PRs to roll"), nil, nil
+		return d.emptyThemesResult(input, deferred)
 	}
 	// Grouping partitions the scope, so the themes' members are exactly
 	// the in-scope identities. Texts are re-derived at the resolved ref
@@ -553,6 +550,17 @@ func (d *Distill) RollingPR(ctx context.Context, _ *mcp.CallToolRequest, input D
 		return errorResult(fmt.Sprintf("%v (run artifact %s records the %d theme(s) finished before the failure)", runErr, artifact, rec.completed())), nil, nil
 	}
 	return rollingPRResult(results, artifact, len(deferred))
+}
+
+// emptyThemesResult ends a rolling_pr call whose grouping holds no
+// themes: when the run deferred new themes below distill.min_theme_size
+// it reports the recorded no-op, and otherwise an empty grouping is an
+// error — there is nothing to roll.
+func (d *Distill) emptyThemesResult(input DistillRollingPRInput, deferred []DeferredTheme) (*mcp.CallToolResult, any, error) {
+	if len(deferred) > 0 {
+		return d.deferredNoOp(input, deferred)
+	}
+	return errorResult("rolling_pr: no themes — pass the run_id group_learners recorded its themes to; an empty grouping has no PRs to roll"), nil, nil
 }
 
 // deferredNoOp ends a rolling_pr run whose every theme was deferred

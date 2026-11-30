@@ -90,6 +90,9 @@ type distillRunState struct {
 }
 
 // distillRunGrouping is group_learners' output as recorded in the run.
+// Themes and Deferred together partition the run's in-scope identities:
+// every identity is a member of exactly one theme or one deferred theme,
+// so grouped + deferred_members == scope_size.
 type distillRunGrouping struct {
 	// GroupedAt is when group_learners ran (UTC).
 	GroupedAt time.Time `json:"grouped_at"`

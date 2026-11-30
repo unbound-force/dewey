@@ -51,10 +51,11 @@ type distillConfigFile struct {
 }
 
 // DistillGroupingConfig is the resolved distill grouping calibration:
-// the embedding-cosine threshold an assignment must clear and the tie
-// margin within which the top two candidates tie. Both depend on how the
-// configured embedding model spreads similarities, so they need
-// recalibrating whenever the embedding model changes.
+// the embedding-cosine threshold an assignment must clear, the tie
+// margin within which the top two candidates tie, and the minimum size a
+// new theme needs to open a rolling PR. The threshold and margin depend
+// on how the configured embedding model spreads similarities, so they
+// need recalibrating whenever the embedding model changes.
 type DistillGroupingConfig struct {
 	// SimilarityThreshold is the minimum cosine similarity for an
 	// embedding assignment, in (0,1).
@@ -88,9 +89,10 @@ type DistillGroupingConfig struct {
 // $XDG_CONFIG_HOME/dewey/config.yaml (or ~/.config/dewey/config.yaml).
 // Each field resolves independently, so a vault can override one value
 // and inherit the other. An invalid value (threshold outside (0,1),
-// margin outside [0,0.5)) is logged as a warning and falls back to the
-// default — it does not fall through to a lower-precedence file. The
-// same rules apply to min_theme_size (an integer of at least 1).
+// margin outside [0,0.5), min_theme_size not a whole number from 1 to
+// 10000) is logged as a warning and falls back to the default — it does
+// not fall through to a lower-precedence file. Each of the three fields
+// (similarity_threshold, tie_margin, min_theme_size) resolves this way.
 func ReadDistillGroupingConfig(deweyDir string) DistillGroupingConfig {
 	cfg := ResolveDistillGroupingConfig(deweyDir)
 	for _, w := range cfg.Warnings {

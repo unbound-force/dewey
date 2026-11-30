@@ -2,9 +2,12 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -186,6 +189,76 @@ func TestDistillRun_MinThemeSizeDefersSmallNewThemes(t *testing.T) {
 		!reflect.DeepEqual(record.Themes, []string{"auth"}) || !reflect.DeepEqual(record.DeferredThemes, []string{"db"}) {
 		t.Errorf("artifact status/scope/themes/deferred = %q/%d/%v/%v, want complete/3/[auth]/[db]",
 			record.Status, record.ScopeSize, record.Themes, record.DeferredThemes)
+	}
+
+	// The deferred learning stays uncited, so the next run's scope
+	// includes it again.
+	next, err := loadDistillRunState(vault, scopeRunID(t, d))
+	if err != nil {
+		t.Fatalf("load next run state: %v", err)
+	}
+	if !slices.Contains(next.InScope, ids[2]) {
+		t.Errorf("next run's in_scope = %v, want it to still include deferred %s", next.InScope, ids[2])
+	}
+}
+
+// TestDistillGroupLearners_DeprecatedInScopeDefers: the deprecated
+// in_scope input applies min_theme_size too — small new themes move from
+// themes to deferred, themes plus deferred still partition in_scope, and
+// the grouping config reports the value and its source.
+func TestDistillGroupLearners_DeprecatedInScopeDefers(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // isolate from the real global config
+	dir, _ := initDistillFixtureRepo(t)
+	group := func() distillGroupResult {
+		t.Helper()
+		d := NewDistill(nil, nil, dir)
+		res, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{InScope: expectedFixtureInScope()})
+		if err != nil {
+			t.Fatalf("GroupLearners returned err %v", err)
+		}
+		var payload distillGroupResult
+		decodeToolJSON(t, "group_learners", res, &payload)
+		return payload
+	}
+	// Pick a minimum that splits the fixture's new themes: one more than
+	// the smallest new theme's size.
+	smallest := 0
+	for _, th := range group().Themes {
+		if th.ExistingArticle == "" && (smallest == 0 || len(th.Members) < smallest) {
+			smallest = len(th.Members)
+		}
+	}
+	if smallest == 0 {
+		t.Fatal("fixture grouping has no new theme to defer")
+	}
+	minSize := smallest + 1
+	vaultCfgDir := writeDistillConfig(t, filepath.Join(dir, deweyWorkspaceDir),
+		fmt.Sprintf("distill:\n  min_theme_size: %d\n", minSize))
+
+	payload := group()
+	if payload.Grouping.MinThemeSize != minSize || payload.Grouping.MinThemeSizeSource != filepath.Join(vaultCfgDir, "config.yaml") {
+		t.Errorf("min_theme_size = %d from %q, want %d from the vault config",
+			payload.Grouping.MinThemeSize, payload.Grouping.MinThemeSizeSource, minSize)
+	}
+	if len(payload.Deferred) == 0 {
+		t.Fatal("deferred is empty, want the smallest new theme deferred")
+	}
+	var members []string
+	for _, th := range payload.Themes {
+		if th.ExistingArticle == "" && len(th.Members) < minSize {
+			t.Errorf("theme %s has %d members, below min %d, but was kept", th.Name, len(th.Members), minSize)
+		}
+		members = append(members, th.Members...)
+	}
+	for _, d := range payload.Deferred {
+		if len(d.Members) >= minSize {
+			t.Errorf("deferred %s has %d members, want fewer than %d", d.Name, len(d.Members), minSize)
+		}
+		members = append(members, d.Members...)
+	}
+	sort.Strings(members)
+	if want := expectedFixtureInScope(); !reflect.DeepEqual(members, want) {
+		t.Errorf("themes plus deferred members = %v, want in_scope %v", members, want)
 	}
 }
 

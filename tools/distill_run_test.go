@@ -170,6 +170,78 @@ func TestDistillRun_StaleScopeRefused(t *testing.T) {
 	}
 }
 
+// TestDistillRun_BacklogFromReplayed covers the backlog_from leg of
+// the staleness check: the run records its bound, and checkRunFresh
+// recomputes the scope with that same bound. A fresh bounded run passes
+// (an unbounded recompute would see a fourth learning and refuse it),
+// a run whose recorded bound is dropped is refused as stale, and a
+// policy change inside the bounded scope is still caught.
+func TestDistillRun_BacklogFromReplayed(t *testing.T) {
+	ids := []string{
+		"auth-20260101T000001-alice",
+		"auth-20260101T000002-bob",
+		"db-20260101T000003-carol",
+		"db-20260301T000004-dave",
+	}
+	vault := initRollingPRFixture(t, map[string]string{
+		ids[0]: rollingFixtureLearning("auth", "Alice's auth learning."),
+		ids[1]: rollingFixtureLearning("auth", "Bob's auth learning."),
+		ids[2]: rollingFixtureLearning("db", "Carol's db learning."),
+		ids[3]: rollingFixtureLearning("db", "Dave's later db learning."),
+	})
+	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	ctx := context.Background()
+
+	// The bound keeps the three January learnings and drops Dave's.
+	const bound = "2026-01-31"
+	res, _, err := d.Scope(ctx, nil, DistillScopeInput{BacklogFrom: bound})
+	if err != nil {
+		t.Fatalf("Scope returned err %v", err)
+	}
+	var payload distillScopeResult
+	decodeToolJSON(t, "scope", res, &payload)
+	if payload.RunID == "" {
+		t.Fatal("bounded scope result has no run_id")
+	}
+	state, err := loadDistillRunState(vault, payload.RunID)
+	if err != nil {
+		t.Fatalf("load run state: %v", err)
+	}
+	if state.BacklogFrom != bound {
+		t.Errorf("run backlog_from = %q, want %q", state.BacklogFrom, bound)
+	}
+	if want := ids[:3]; !reflect.DeepEqual(state.InScope, want) {
+		t.Fatalf("run in_scope = %v, want %v", state.InScope, want)
+	}
+
+	// Fresh: the replayed bound reproduces the recorded scope.
+	if err := d.checkRunFresh(ctx, state); err != nil {
+		t.Errorf("fresh bounded run refused: %v", err)
+	}
+	res, _, _ = d.GroupLearners(ctx, nil, DistillGroupInput{RunID: payload.RunID})
+	if res == nil {
+		t.Fatal("group_learners on a fresh bounded run returned a nil result")
+	}
+	if res.IsError {
+		t.Errorf("group_learners on a fresh bounded run failed: %+v", res.Content)
+	}
+
+	// A dropped bound recomputes the unbounded scope and must not match.
+	unbounded := state
+	unbounded.BacklogFrom = ""
+	err = d.checkRunFresh(ctx, unbounded)
+	if !errors.Is(err, errStaleRun) || !strings.Contains(err.Error(), "3 in scope then, 4 now") {
+		t.Errorf("dropped bound: err = %v, want errStaleRun with \"3 in scope then, 4 now\"", err)
+	}
+
+	// A moved scope inside the bound is still refused.
+	writeFixtureFile(t, vault, ".uf/dewey/distill-policy.yaml", "exclude_tags:\n  - auth\n")
+	res, _, _ = d.GroupLearners(ctx, nil, DistillGroupInput{RunID: payload.RunID})
+	if got := toolErrorText(t, "group_learners", res); !strings.Contains(got, "scope changed") || !strings.Contains(got, "3 in scope then, 1 now") {
+		t.Errorf("group_learners error = %q, want a scope-changed refusal with \"3 in scope then, 1 now\"", got)
+	}
+}
+
 // TestDistillRun_CheckRunFreshWrapsSentinel pins errStaleRun on both
 // staleness kinds, so callers can tell staleness from other failures.
 func TestDistillRun_CheckRunFreshWrapsSentinel(t *testing.T) {

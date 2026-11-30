@@ -2,7 +2,8 @@
 
 ## Input
 
-- `themes: Theme[]`
+- `run_id`: the scope tool's `run_id`, after `group_learners` recorded its themes. The themes are read from the run file; a stale run is refused before any work (see the scope contract's Stale-run refusal), and a run with no recorded grouping is refused with a pointer to `group_learners`.
+- `themes: Theme[]` (**deprecated**, kept for one release): the pre-`run_id` input. Passing it together with `run_id` is an error.
 - `dry_run` (optional, bool): output-only preview (the `--dry-run` flag) — see Dry Run below
 - Existing open PRs (via `gh pr list --label dewey-distill --state open`)
 
@@ -26,6 +27,18 @@ Per theme:
 ## Dry Run
 
 `dry_run: true` (the `/dewey-distill-auto --dry-run` preview, FR-020 backlog planning): the run enforces the same clean-tree precondition and resolves the same open-PR mapping a real run would, then performs **no mutation** — no branch checkout, no article write, no push, no `gh pr create`/`gh pr edit`. Each theme returns one would-be result: `would_create` (no open PR for its branch) or `would_update` (open PR found, PR number carried). A dry run records **no durable run artifact** — the preview result is the run's entire output, and the append-only `.uf/dewey/distill-runs/` history describes only real runs.
+
+## Run Artifact (schema 2)
+
+Every real run writes one `.uf/dewey/distill-runs/<YYYYMMDD-HHMMSS>.json` record (field list in the scope contract's Durable No-Op Record), kept current as the run progresses so an interrupted run still leaves an audit trail:
+
+- **Written before the first theme** with `status: running`, `run_id` (empty for the deprecated `themes` input), and the full `themes` list.
+- **Rewritten atomically after each theme**, adding it to `themes_completed` and its branch to `prs_touched`.
+- **Closed** as `status: complete`, or as `status: incomplete` with `error` set. A cancelled call (for example an MCP timeout) records the themes it finished; the run checks for cancellation between themes. A process killed outright leaves `status: running` with the same lists.
+- **Refused runs are recorded**: a run refused before its first theme (dirty tracked tree, failed `gh pr list`, invalid branch) leaves an `incomplete` record with no completed themes and the refusal as `error`.
+- A failed per-theme rewrite does not stop the run; the closing write repairs it, or reports the failure.
+
+After a partial run, the caller reports what was completed and does not retry within the same run.
 
 ## Branch Sanitization (FR-011)
 
@@ -88,5 +101,9 @@ Escaped per Sanitization Gate; capped at 65k chars total body.
 - Poison tag `../../x` → sanitized branch, no traversal.
 - Human edit + regeneration → not overwritten, flagged.
 - Racing create → single PR, second becomes update.
-- Dry run → `would_create`/`would_update` per theme, no gh call past list, no branch, no artifact; dirty tree still refuses.
-- Run artifact carries `schema: 1`.
+- Dry run → `would_create`/`would_update` per theme, no gh call past list, no branch, no artifact; dirty tree still refuses. Holds for `run_id` input too.
+- Run artifact carries `schema: 2`.
+- `run_id` round trip (scope → group_learners → rolling_pr) → `complete` artifact carrying the `run_id`.
+- Cancelled during the second theme → `incomplete`, `themes_completed` holds the first, no temp files left.
+- Dirty tree refusal → `incomplete` artifact with the refusal as `error`.
+- `run_id` with `themes` → error; `run_id` before `group_learners` → error.

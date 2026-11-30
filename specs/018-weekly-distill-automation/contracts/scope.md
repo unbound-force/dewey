@@ -16,10 +16,30 @@ scope(ref):
   cited = union( parse_frontmatter(blob).sources for blob in compiled_blobs )
   raw = learnings - cited
   filtered = raw - policy.exclude_tags.matches(raw)
-  return { all: learnings, cited, in_scope: filtered, provenance: git:<ref>:<sha> }
+  run_id = record_run(filtered)   # only when filtered is non-empty
+  return { all: learnings, cited, in_scope: filtered, provenance: git:<ref>:<sha>, run_id }
 ```
 
 Fallback when not git / no ref: scan `.uf/dewey/learnings/*.md` + SQLite `pages` with `namespace=learning`; provenance `filesystem:degraded` + warning.
+
+## Run State (`run_id` hand-off)
+
+The later stages (`group_learners`, `rolling_pr`) never take the in-scope set from the agent. A non-empty scope is recorded server-side, and the agent carries only the returned `run_id` (unbound-force/dewey#295: copying ~2,000 identities between calls dropped a learning, cut decisions and truncated JSON).
+
+- **`run_id`**: `YYYYMMDDTHHMMSS-xxxxxxxx` (the scope call's UTC timestamp plus 8 random hex digits). Inputs are validated against this grammar before any path is built, so a `run_id` cannot name a file outside the state directory.
+- **Run file**: `.uf/dewey/distill-state/<run_id>.json` `{ schema, run_id, created_at, vault_head, backlog_from, provenance, scope_digest, in_scope[], grouping }`. `grouping` is absent until `group_learners` records its themes.
+- **Self-ignoring directory**: `distill-state/` writes its own `.gitignore` (`*`), so run files never appear as untracked changes and are never committed. A symlinked `distill-state` directory is refused on save and on load.
+- **Empty scope records no run**: the no-op path returns no `run_id`.
+- **Housekeeping**: recording a run prunes state files and leftover `.distill-*.tmp` files older than seven days (best effort; a failed prune never fails the scope call). Run files and artifact rewrites are written atomically through a `.distill-*.tmp` temp file.
+
+### Stale-run refusal
+
+Before doing any work, `group_learners` and `rolling_pr` load the run and refuse it as stale when either check fails:
+
+1. **Vault HEAD moved**: the vault's current HEAD differs from `vault_head`.
+2. **Scope changed**: the scope recomputed with the run's `backlog_from` has a different `scope_digest` (sha256 over the sorted in-scope identities). This catches changes that do not move HEAD: a fetched default-branch ref, a policy edit, or new store learnings. In degraded filesystem mode the error adds a hint that background indexing may still be restoring store learnings.
+
+The error says what changed and tells the caller to call `scope` again and use its new `run_id`. A run file with an unknown schema is refused the same way.
 
 ## Policy Exclusions (`.uf/dewey/distill-policy.yaml`)
 
@@ -43,7 +63,7 @@ Optional file; when present it is bounded before use (FR-007):
 
 Empty scope exits no-op with no PR and no comment, but MUST still record a durable run artifact (FR-021):
 
-- Path `.uf/dewey/distill-runs/<YYYYMMDD-HHMMSS>.json` (also logged to pane) `{ schema, run_at, scope_size, themes, prs_touched[], no_op_reason }`. `schema` is the record's JSON schema version (`1` today) so future field changes remain distinguishable across the append-only history.
+- Path `.uf/dewey/distill-runs/<YYYYMMDD-HHMMSS>.json` (also logged to pane) `{ schema, run_at, run_id, status, scope_size, themes, themes_completed[], prs_touched[], no_op_reason, error }`. `schema` is the record's JSON schema version (`2` today; schema 2 added `run_id`, `status`, `themes_completed` and `error`) so future field changes remain distinguishable across the append-only history. `run_id` and `status` are empty on no-op records; `rolling_pr` sets them on its runs (see the rolling-PR contract's Run Artifact section).
 - If `in_scope == ∅`, artifact says `no_op_reason: "empty scope"` and is the sole audit surface (PR/issue bodies do not exist on that path).
 
 ## Invariants
@@ -58,7 +78,12 @@ Empty scope exits no-op with no PR and no comment, but MUST still record a durab
 - Fixture: 10 learnings, 2 cited → 8 in-scope exact equality.
 - Policy excludes `scratch-*` → removed.
 - Missing policy → default, no error.
-- Empty → no-op with artifact.
+- Empty → no-op with artifact, no `run_id`, no run file.
+- Non-empty → `run_id` returned; run file holds the in-scope set; `git status` stays clean with the state directory present.
+- HEAD moved, or policy changed with HEAD unchanged → later stage refuses the run as stale.
+- Path-traversal or unknown `run_id` → error, no file read outside `distill-state/`.
+- Symlinked `distill-state/` → refused.
+- State files older than seven days → pruned when the next run is recorded.
 - `backlog_from` on/after every fixture timestamp → full set; before every timestamp → empty no-op; invalid date → error result.
 - Non-git → degraded, no panic.
 - Over-broad `["*"]` → warn, not starved.

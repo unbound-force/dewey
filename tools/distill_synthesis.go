@@ -200,62 +200,18 @@ func composeThemeArticle(ctx context.Context, synth llm.Synthesizer, base string
 		return composedArticle{}, &themeSynthesisError{theme: theme.Name, reason: err.Error()}
 	}
 
-	allowed := make(map[string]bool)
-	for _, id := range sel.baseCited {
-		allowed[id] = true
+	allowed := citableIdentities(sel, baseBody)
+	body, proposals, added, held, err := verifySynthesizedBody(raw, allowed, sel.fresh, theme.Name)
+	if err != nil {
+		return composedArticle{}, err
 	}
-	_, baseGroups := scanBrackets(baseBody)
-	for _, id := range citationIdentities(baseGroups) {
-		allowed[id] = true
-	}
-	for _, l := range sel.fresh {
-		allowed[l.ID] = true
-	}
-	body, proposals, _ := parseSupersessionProposals(raw, sortedBoolKeys(allowed))
-	body = stripUnsafeLearningContent(body)
-	if _, rest := splitTitle(body); rest != body {
-		body = rest // the model added a title despite the instruction
-	}
-	body = strings.TrimSpace(body)
-	if body == "" {
-		return composedArticle{}, &themeSynthesisError{theme: theme.Name, reason: "the synthesized article is empty"}
-	}
-
-	_, groups := scanBrackets(body)
-	cited := make(map[string]bool)
-	for _, id := range citationIdentities(groups) {
-		if !allowed[id] {
-			return composedArticle{}, &themeSynthesisError{theme: theme.Name,
-				reason: fmt.Sprintf("the synthesized article cites %s, which is not a learning of this theme", id)}
-		}
-		cited[id] = true
-	}
-	for _, l := range sel.fresh {
-		if cited[l.ID] {
-			out.Added = append(out.Added, l.ID)
-		} else {
-			out.Held = append(out.Held, l.ID)
-		}
-	}
-	if len(out.Added) == 0 {
-		return composedArticle{}, &themeSynthesisError{theme: theme.Name, reason: "the synthesized article cites none of the new learnings"}
-	}
-
+	out.Added = added
+	out.Held = append(out.Held, held...)
 	out.Sources = append(append([]string(nil), sel.baseCited...), out.Added...)
 	out.Model = synth.ModelID()
 	out.Proposals = proposals
 	out.Conflicts = sectionLines(body, "Open Conflicts")
-
-	if front == "" {
-		front = "topic: " + theme.Name
-	}
-	front = setFrontmatterLine(front, "tier", "tier: "+DistillTierDraft)
-	front = setFrontmatterLine(front, "compiled_at", "compiled_at: "+now.UTC().Format(time.RFC3339))
-	front = setFrontmatterLine(front, "compiled_by", "compiled_by: "+distillCompiledBy)
-	if out.Model != "" && sanitize.SafeFrontmatterScalar(out.Model) {
-		front = setFrontmatterLine(front, "synthesis_model", "synthesis_model: "+out.Model)
-	}
-	front = setFrontmatterLine(front, "sources", renderSourcesBlock(out.Sources))
+	front = composeFrontmatter(front, theme.Name, out.Model, out.Sources, now)
 
 	var sb strings.Builder
 	sb.WriteString("---\n")
@@ -269,16 +225,96 @@ func composeThemeArticle(ctx context.Context, synth llm.Synthesizer, base string
 
 	// The frontmatter is built from baseCited, so this cannot fail today;
 	// it guards the invariant against a later change to the assembly.
-	got := make(map[string]bool)
-	for _, id := range parseArticleSources(out.Content) {
-		got[id] = true
-	}
+	return out, verifySourcesSurvive(out.Content, sel.baseCited, theme.Name)
+}
+
+// citableIdentities is the closed set of learning identities the
+// synthesized article may cite: the sources the base article declares,
+// the identities its body already cites, and this run's fresh learnings.
+func citableIdentities(sel themeSelection, baseBody string) map[string]bool {
+	allowed := make(map[string]bool)
 	for _, id := range sel.baseCited {
-		if !got[id] {
-			return composedArticle{}, fmt.Errorf("distill rolling pr: synthesis of %s would drop cited source %s; refusing to rewrite the article", theme.Name, id)
+		allowed[id] = true
+	}
+	_, baseGroups := scanBrackets(baseBody)
+	for _, id := range citationIdentities(baseGroups) {
+		allowed[id] = true
+	}
+	for _, l := range sel.fresh {
+		allowed[l.ID] = true
+	}
+	return allowed
+}
+
+// verifySynthesizedBody cleans and verifies the synthesizer's raw output
+// for one theme: supersession proposals are stripped (they surface in the
+// PR body, not the article), a stray title is removed, and the body must
+// be non-empty, cite only citable identities, and cite at least one
+// fresh learning. It returns the cleaned body, the proposals, and the
+// fresh learnings split into cited (added) and uncited (held).
+func verifySynthesizedBody(raw string, allowed map[string]bool, fresh []freshLearning, themeName string) (string, []SupersessionProposal, []string, []string, error) {
+	body, proposals, _ := parseSupersessionProposals(raw, sortedBoolKeys(allowed))
+	body = stripUnsafeLearningContent(body)
+	if _, rest := splitTitle(body); rest != body {
+		body = rest // the model added a title despite the instruction
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return "", nil, nil, nil, &themeSynthesisError{theme: themeName, reason: "the synthesized article is empty"}
+	}
+	_, groups := scanBrackets(body)
+	cited := make(map[string]bool)
+	for _, id := range citationIdentities(groups) {
+		if !allowed[id] {
+			return "", nil, nil, nil, &themeSynthesisError{theme: themeName,
+				reason: fmt.Sprintf("the synthesized article cites %s, which is not a learning of this theme", id)}
+		}
+		cited[id] = true
+	}
+	var added, held []string
+	for _, l := range fresh {
+		if cited[l.ID] {
+			added = append(added, l.ID)
+		} else {
+			held = append(held, l.ID)
 		}
 	}
-	return out, nil
+	if len(added) == 0 {
+		return "", nil, nil, nil, &themeSynthesisError{theme: themeName, reason: "the synthesized article cites none of the new learnings"}
+	}
+	return body, proposals, added, held, nil
+}
+
+// composeFrontmatter builds the article's frontmatter: the base's kept
+// lines with tier, compiled_at, compiled_by, synthesis_model, and sources
+// set by Dewey rather than the model, so a prior citation cannot be lost.
+func composeFrontmatter(front, themeName, model string, sources []string, now time.Time) string {
+	if front == "" {
+		front = "topic: " + themeName
+	}
+	front = setFrontmatterLine(front, "tier", "tier: "+DistillTierDraft)
+	front = setFrontmatterLine(front, "compiled_at", "compiled_at: "+now.UTC().Format(time.RFC3339))
+	front = setFrontmatterLine(front, "compiled_by", "compiled_by: "+distillCompiledBy)
+	if model != "" && sanitize.SafeFrontmatterScalar(model) {
+		front = setFrontmatterLine(front, "synthesis_model", "synthesis_model: "+model)
+	}
+	return setFrontmatterLine(front, "sources", renderSourcesBlock(sources))
+}
+
+// verifySourcesSurvive guards the frontmatter assembly against a later
+// change: every source the base article cited must still be cited by the
+// composed article, or the rewrite is refused.
+func verifySourcesSurvive(content string, baseCited []string, themeName string) error {
+	got := make(map[string]bool)
+	for _, id := range parseArticleSources(content) {
+		got[id] = true
+	}
+	for _, id := range baseCited {
+		if !got[id] {
+			return fmt.Errorf("distill rolling pr: synthesis of %s would drop cited source %s; refusing to rewrite the article", themeName, id)
+		}
+	}
+	return nil
 }
 
 // splitTitle splits a leading "# " title line off body, returning ""

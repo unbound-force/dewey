@@ -901,6 +901,7 @@ func (e *gitEnv) createThemePR(ctx context.Context, theme Theme, branch string, 
 			Theme:       theme.Name,
 			Branch:      branch,
 			State:       RollingPRUntouched,
+			Held:        len(article.Held),
 			TierWritten: DistillTierDraft,
 		}, nil
 	}
@@ -933,12 +934,12 @@ func (e *gitEnv) publishCreatedBranch(ctx context.Context, theme Theme, branch s
 		// exists. Retry as update against it.
 		return e.retryAsUpdate(ctx, theme, branch, input)
 	}
-	return e.createdResult(ctx, theme, branch, number)
+	return e.createdResult(ctx, theme, branch, number, len(article.Held))
 }
 
 // createdResult assembles the created-state result: the pushed branch
-// tip, the PR number, and the run's labels.
-func (e *gitEnv) createdResult(ctx context.Context, theme Theme, branch string, number int) (RollingPRResult, error) {
+// tip, the PR number, the held-learning count, and the run's labels.
+func (e *gitEnv) createdResult(ctx context.Context, theme Theme, branch string, number int, held int) (RollingPRResult, error) {
 	head, err := e.runGit(ctx, "rev-parse", "HEAD")
 	if err != nil {
 		return RollingPRResult{}, err
@@ -952,6 +953,7 @@ func (e *gitEnv) createdResult(ctx context.Context, theme Theme, branch string, 
 		Labels:                []string{LabelHumanGate, LabelDeweyDistill},
 		HeadSHA:               strings.TrimSpace(head),
 		HumanCommitsPreserved: true,
+		Held:                  held,
 		TierWritten:           DistillTierDraft,
 	}, nil
 }
@@ -1052,6 +1054,7 @@ func (e *gitEnv) finalizeThemeUpdate(ctx context.Context, theme Theme, branch st
 		PRNumber:     pr.Number,
 		Labels:       []string{LabelHumanGate, LabelDeweyDistill},
 		SkippedFiles: sortedBoolKeys(plan.skipped),
+		Held:         len(article.Held),
 		TierWritten:  DistillTierDraft,
 	}
 	committed, err := e.commitTheme(ctx, theme, written)

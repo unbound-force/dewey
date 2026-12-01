@@ -71,6 +71,7 @@ func deriveWorkspaceArticleTier(resolver *gitref.BlobResolver, vaultDir, theme s
 // merged, vouched article without any manual intervention beyond the
 // reviewer suggestion and the final merge.
 func TestSC007_UnattendedCycleYieldsValidatedViaGitVouch(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	const alice = "auth-20260101T000001-alice"
 	const govAlice = "governance-20260101T000001-alice"
 	texts := map[string]string{
@@ -239,6 +240,7 @@ func TestSC007_UnattendedCycleYieldsValidatedViaGitVouch(t *testing.T) {
 // after it (excluded from this run's window), and a legacy no-timestamp
 // identity that always passes.
 func TestBacklogBootstrap_PreviewThenRealRun(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	const zed = "auth-20260101T000000-zed"     // cited by the seed article — out of scope
 	const alice = "auth-20261020T000001-alice" // backlog: joins the existing auth article
 	const bob = "governance-20261021T000002-bob"

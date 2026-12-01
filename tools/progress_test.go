@@ -212,7 +212,7 @@ func TestProgressReporter_TokenOnlyOverMCP(t *testing.T) {
 func TestDistillGroupLearners_ReportsProgress(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // isolate from the real global config
 	vault, _ := distillRunFixture(t)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 	runID := scopeRunID(t, d)
 
 	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
@@ -241,7 +241,7 @@ func TestDistillGroupLearners_ReportsProgress(t *testing.T) {
 func TestDistillRollingPR_ReportsProgressPerTheme(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // isolate from the real global config
 	vault, _ := distillRunFixture(t)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 	runID := scopeRunID(t, d)
 	if res, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{RunID: runID}); err != nil || res.IsError {
 		t.Fatalf("GroupLearners: err %v, result %+v", err, res)

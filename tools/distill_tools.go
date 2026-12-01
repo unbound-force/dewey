@@ -32,6 +32,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/unbound-force/dewey/v3/embed"
 	"github.com/unbound-force/dewey/v3/gitref"
+	"github.com/unbound-force/dewey/v3/llm"
 	"github.com/unbound-force/dewey/v3/store"
 )
 
@@ -55,6 +56,10 @@ type Distill struct {
 	// remotes or gh binaries (CS-007 dependency injection).
 	gitRunner gitref.Runner
 	ghRunner  GhRunner
+	// synth writes each rolling PR's article (#328); a real rolling_pr
+	// run refuses without an available one. Nil is allowed at
+	// construction: scope, grouping, and dry runs do not use it.
+	synth llm.Synthesizer
 }
 
 // NewDistill creates the distill pipeline handler over the given store,
@@ -63,8 +68,8 @@ type Distill struct {
 // embedder degrades grouping to tag centroids, and an empty vault path
 // fails every handler at call time with a clear error (the server
 // always configures the vault; the guard documents the invariant).
-func NewDistill(s *store.Store, e embed.Embedder, vaultPath string) *Distill {
-	return &Distill{store: s, embedder: e, vaultPath: vaultPath}
+func NewDistill(s *store.Store, e embed.Embedder, synth llm.Synthesizer, vaultPath string) *Distill {
+	return &Distill{store: s, embedder: e, synth: synth, vaultPath: vaultPath}
 }
 
 // --- scope (contracts/scope.md) ---
@@ -487,6 +492,13 @@ func (d *Distill) RollingPR(ctx context.Context, req *mcp.CallToolRequest, input
 	if input.RunID != "" && len(input.Themes) > 0 {
 		return errorResult("rolling_pr: pass run_id or themes, not both — run_id is the supported input; themes is deprecated"), nil, nil
 	}
+	// Rolling PRs carry synthesized articles (#328): a real run needs an
+	// available synthesizer and refuses up front, before recording a run
+	// or touching a branch. A dry run previews without one.
+	if !input.DryRun && (d.synth == nil || !d.synth.Available()) {
+		return errorResult("rolling_pr: " + synthesisUnavailableReason(d.synth) +
+			"; rolling PRs carry synthesized articles, so configure synthesis in config.yaml (see dewey doctor) and run again"), nil, nil
+	}
 	themes := input.Themes
 	var deferred []DeferredTheme
 	if input.RunID != "" {
@@ -521,7 +533,14 @@ func (d *Distill) RollingPR(ctx context.Context, req *mcp.CallToolRequest, input
 	defer prog.close()
 	// The run options default to the production runners; injected
 	// seams (tests) forward through unchanged.
-	opts := RollingPROptions{VaultDir: d.vaultPath, GitRunner: d.gitRunner, GhRunner: d.ghRunner}
+	cfg := ReadDistillGroupingConfig(filepath.Join(d.vaultPath, deweyWorkspaceDir))
+	opts := RollingPROptions{
+		VaultDir:       d.vaultPath,
+		GitRunner:      d.gitRunner,
+		GhRunner:       d.ghRunner,
+		Synthesizer:    d.synth,
+		MaxNewPerTheme: cfg.MaxNewPerTheme,
+	}
 	prInput := RollingPRInput{
 		Themes: themes,
 		Texts:  groupInput.Texts,

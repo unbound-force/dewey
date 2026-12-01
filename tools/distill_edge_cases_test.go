@@ -42,7 +42,7 @@ func TestEdgeCase_EmptyScopePostsNothingAndLeavesPRs(t *testing.T) {
 	// still uncited and now open under review.
 	gh := newFakeGH(t, 11)
 	results, err := ManageRollingPRs(context.Background(),
-		RollingPROptions{VaultDir: vault, GhRunner: gh},
+		RollingPROptions{Synthesizer: testSynth{}, Now: fixedNow, VaultDir: vault, GhRunner: gh},
 		RollingPRInput{Themes: []Theme{distillTestTheme("auth", "", alice, bob)}, Texts: texts})
 	if err != nil {
 		t.Fatalf("establish the prior run's theme PR: %v", err)
@@ -77,7 +77,7 @@ func TestEdgeCase_EmptyScopePostsNothingAndLeavesPRs(t *testing.T) {
 
 	// The new weekly run starts: the scope tool computes from git
 	// alone and finds every learning cited.
-	d := &Distill{vaultPath: vault}
+	d := &Distill{synth: testSynth{}, vaultPath: vault}
 	res, _, err := d.Scope(context.Background(), nil, DistillScopeInput{})
 	if err != nil {
 		t.Fatalf("scope tool: %v", err)

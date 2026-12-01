@@ -173,7 +173,7 @@ func newServer(b backend.Backend, readOnly bool, opts ...serverOption) (*mcp.Ser
 		// store backs the scope's SQLite learning union (nil degrades
 		// to the filesystem leg); the vault path anchors git, files,
 		// and artifacts.
-		distill := tools.NewDistill(cfg.store, cfg.embedder, cfg.vaultPath)
+		distill := tools.NewDistill(cfg.store, cfg.embedder, cfg.synth, cfg.vaultPath)
 		toolCount += registerDistillTools(srv, distill)
 	}
 

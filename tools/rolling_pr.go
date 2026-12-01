@@ -31,7 +31,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/unbound-force/dewey/v3/gitref"
-	"github.com/unbound-force/dewey/v3/sanitize"
+	"github.com/unbound-force/dewey/v3/llm"
 )
 
 // DistillBranchPrefix namespaces every rolling distill branch
@@ -492,6 +492,12 @@ const (
 	// and the remote branch is left at its pre-rebase state so no human
 	// change is dropped (FR-015).
 	RollingPRConflict = "conflict"
+	// RollingPRSkipped marks a theme whose article could not be
+	// synthesized (no provider, a provider failure, or output that failed
+	// verification): nothing was written or pushed, its PR (if any) was
+	// left as it was, and its learnings stay in scope for a later run
+	// (#328: raw learning text is never committed instead).
+	RollingPRSkipped = "skipped"
 	// RollingPRWouldCreate marks a dry-run theme whose PR a real run
 	// would open: no open PR exists for its branch, and the preview
 	// performed no mutation (no branch, no article, no push).
@@ -528,6 +534,17 @@ type RollingPROptions struct {
 	DistillerName string
 	// DistillerEmail pairs with DistillerName in commit authorship.
 	DistillerEmail string
+	// Synthesizer writes each theme's article from the article it joins
+	// and the theme's new learnings (#328, FR-012). A real run requires
+	// one; a dry run does not use it.
+	Synthesizer llm.Synthesizer
+	// MaxNewPerTheme caps how many new learnings one run synthesizes
+	// into a theme's article (distill.max_new_per_theme); the rest stay
+	// in scope for a later run. Zero or less selects the default.
+	MaxNewPerTheme int
+	// Now stamps compiled_at on synthesized articles; nil selects
+	// time.Now.
+	Now func() time.Time
 }
 
 // RollingPRResult reports one theme's rolling-PR outcome: the branch and
@@ -562,6 +579,11 @@ type RollingPRResult struct {
 	// TierWritten is the tier the run wrote — always draft (FR-012);
 	// the field makes the invariant auditable per result.
 	TierWritten string `json:"tier_written"`
+	// Held counts new learnings left in scope for a later run: past the
+	// per-run cap, or not cited by the synthesized article.
+	Held int `json:"held,omitempty"`
+	// Reason says why a theme was skipped (skipped state only).
+	Reason string `json:"reason,omitempty"`
 }
 
 // RollingPRInput carries one run's grouping output plus the texts and
@@ -608,6 +630,10 @@ type gitEnv struct {
 	// PR labels already made sure of this run.
 	headOwner     *string
 	labelsEnsured map[string]bool
+	// synth, maxNew, and now drive article synthesis (#328).
+	synth  llm.Synthesizer
+	maxNew int
+	now    func() time.Time
 }
 
 // runGit runs one git command, translating a non-zero exit into an error
@@ -704,6 +730,13 @@ func ManageRollingPRs(ctx context.Context, opts RollingPROptions, input RollingP
 		return results, nil
 	}
 
+	// A real run synthesizes every article (#328, FR-012): without a
+	// synthesizer it refuses before touching any branch, rather than
+	// committing raw learning text.
+	if env.synth == nil {
+		return nil, fmt.Errorf("distill rolling pr: no synthesis provider is configured; rolling PRs carry synthesized articles (configure synthesis in config.yaml — see dewey doctor)")
+	}
+
 	var results []RollingPRResult
 	for _, theme := range themes {
 		if err := ctx.Err(); err != nil {
@@ -736,11 +769,17 @@ func newGitEnv(opts RollingPROptions) (*gitEnv, error) {
 		return nil, fmt.Errorf("distill rolling pr: vault dir %s is not a directory", opts.VaultDir)
 	}
 	env := &gitEnv{
-		dir:   opts.VaultDir,
-		git:   opts.GitRunner,
-		gh:    opts.GhRunner,
-		name:  opts.DistillerName,
-		email: opts.DistillerEmail,
+		dir:    opts.VaultDir,
+		git:    opts.GitRunner,
+		gh:     opts.GhRunner,
+		name:   opts.DistillerName,
+		email:  opts.DistillerEmail,
+		synth:  opts.Synthesizer,
+		maxNew: opts.MaxNewPerTheme,
+		now:    opts.Now,
+	}
+	if env.now == nil {
+		env.now = time.Now
 	}
 	if env.git == nil {
 		env.git = gitref.ExecRunner{}
@@ -799,10 +838,30 @@ func prepareDistillRun(ctx context.Context, env *gitEnv, opts RollingPROptions) 
 // manageOneTheme dispatches one theme: the update path when its branch
 // has an open PR, the create path otherwise.
 func (e *gitEnv) manageOneTheme(ctx context.Context, theme Theme, branch string, openByBranch map[string]OpenDistillPR, input RollingPRInput) (RollingPRResult, error) {
-	if pr, ok := openByBranch[branch]; ok {
-		return e.updateThemePR(ctx, theme, branch, pr, input, false)
+	pr, open := openByBranch[branch]
+	var result RollingPRResult
+	var err error
+	if open {
+		result, err = e.updateThemePR(ctx, theme, branch, pr, input, false)
+	} else {
+		result, err = e.createThemePR(ctx, theme, branch, input, false)
 	}
-	return e.createThemePR(ctx, theme, branch, input, false)
+	// A theme whose synthesis failed is skipped, not fatal: synthesis
+	// runs before anything is written, so the theme left no change, and
+	// the run goes on with the next theme.
+	if se, ok := asThemeSynthesisError(err); ok {
+		scopeLogger.Warn("distill rolling pr: theme skipped", "theme", theme.Name, "reason", se.reason)
+		return RollingPRResult{
+			Theme:                 theme.Name,
+			Branch:                branch,
+			PRNumber:              pr.Number,
+			State:                 RollingPRSkipped,
+			HumanCommitsPreserved: true,
+			TierWritten:           DistillTierDraft,
+			Reason:                se.reason,
+		}, nil
+	}
+	return result, err
 }
 
 // createThemePR lands one theme with no open PR (contracts/rolling-pr.md
@@ -823,7 +882,7 @@ func (e *gitEnv) createThemePR(ctx context.Context, theme Theme, branch string, 
 	if _, err := e.runGit(ctx, "checkout", "-B", branch, e.baseSHA); err != nil {
 		return RollingPRResult{}, err
 	}
-	written, article, err := e.writeThemeFiles(theme, input, nil, nil)
+	written, article, err := e.writeThemeFiles(ctx, theme, input, nil, nil)
 	if err != nil {
 		return RollingPRResult{}, err
 	}
@@ -983,7 +1042,7 @@ func (e *gitEnv) updateThemePR(ctx context.Context, theme Theme, branch string, 
 // once when a racing run moved the remote), verify the human commits
 // survived the rebase, and edit the PR body.
 func (e *gitEnv) finalizeThemeUpdate(ctx context.Context, theme Theme, branch string, pr OpenDistillPR, input RollingPRInput, plan themeWritePlan, remoteSHA string, humanBefore []string, retried bool) (RollingPRResult, error) {
-	written, article, err := e.writeThemeFiles(theme, input, plan.skipped, plan.existingCited)
+	written, article, err := e.writeThemeFiles(ctx, theme, input, plan.skipped, plan.existingCited)
 	if err != nil {
 		return RollingPRResult{}, err
 	}
@@ -1179,16 +1238,16 @@ func (e *gitEnv) planThemeWrites(ctx context.Context, theme Theme, input Rolling
 	}
 
 	currentArticle := e.gitShow(ctx, tracking, articlePath)
-	articleContent, _, err := RenderThemeArticle(currentArticle, theme, input.Texts, DistillTierDraft)
+	// SC-004 is scope-based (#328): the article changes exactly when the
+	// theme has a new member, not cited by the branch's article, that
+	// passes the sanitization gate. Deciding this needs no synthesis, so
+	// a run with nothing new never calls the synthesizer.
+	sel, err := selectFreshLearnings(currentArticle, theme, input.Texts, e.maxNew)
 	if err != nil {
 		return plan, err
 	}
-	plan.existingCited = parseArticleSources(currentArticle)
-	if articleContent != "" {
-		// An empty render (all members dropped) never counts as a
-		// content change: an existing article must not be emptied.
-		plan.hasChanges = articleContent != currentArticle
-	}
+	plan.existingCited = sel.baseCited
+	plan.hasChanges = len(sel.fresh) > 0
 	for path, successor := range hygienePaths {
 		if plan.skipped[path] {
 			continue
@@ -1221,28 +1280,38 @@ func (e *gitEnv) themeArticleBase(articlePath string, existingCited []string) (s
 	return base, existingCited, nil
 }
 
-// writeThemeFiles writes the theme's draft article and pending learning
-// hygiene into the working tree (the caller has the theme branch checked
-// out), skipping paths the regeneration guard protects, and returns the
-// written paths plus the theme's review-queue article section.
-func (e *gitEnv) writeThemeFiles(theme Theme, input RollingPRInput, skip map[string]bool, existingCited []string) ([]string, ReviewQueueArticle, error) {
+// writeThemeFiles synthesizes the theme's draft article (#328) and
+// writes it plus pending learning hygiene into the working tree (the
+// caller has the theme branch checked out), skipping paths the
+// regeneration guard protects, and returns the written paths plus the
+// theme's review-queue article section. Synthesis runs before anything
+// is written, so a themeSynthesisError leaves the tree untouched.
+func (e *gitEnv) writeThemeFiles(ctx context.Context, theme Theme, input RollingPRInput, skip map[string]bool, existingCited []string) ([]string, ReviewQueueArticle, error) {
 	articlePath := themeArticlePath(theme)
 	// The article as checked out (the base's on the create path, the
-	// branch's on the update path): the render keeps it and adds to it.
+	// branch's on the update path): synthesis revises it.
 	base, existingCited, err := e.themeArticleBase(articlePath, existingCited)
 	if err != nil {
 		return nil, ReviewQueueArticle{}, err
 	}
-	content, dropped, err := RenderThemeArticle(base, theme, input.Texts, DistillTierDraft)
-	if err != nil {
-		return nil, ReviewQueueArticle{}, err
+	var composed composedArticle
+	if skip[articlePath] {
+		// A human edit owns the article: no synthesis, no write. The
+		// skip surfaces in the PR body.
+		sel, err := selectFreshLearnings(base, theme, input.Texts, e.maxNew)
+		if err != nil {
+			return nil, ReviewQueueArticle{}, err
+		}
+		composed = composedArticle{Sources: sel.baseCited, Dropped: sel.dropped}
+	} else {
+		composed, err = composeThemeArticle(ctx, e.synth, base, theme, input.Texts, e.maxNew, e.now())
+		if err != nil {
+			return nil, ReviewQueueArticle{}, err
+		}
 	}
 	var written []string
-	// An empty render (every member dropped at the sanitization gate)
-	// writes no article: an existing article is never emptied — the
-	// drops surface in the PR body instead.
-	if content != "" && !skip[articlePath] {
-		if err := writeFileInVault(e.dir, articlePath, content); err != nil {
+	if composed.Content != "" {
+		if err := writeFileInVault(e.dir, articlePath, composed.Content); err != nil {
 			return nil, ReviewQueueArticle{}, err
 		}
 		written = append(written, articlePath)
@@ -1253,47 +1322,42 @@ func (e *gitEnv) writeThemeFiles(theme Theme, input RollingPRInput, skip map[str
 	}
 	written = append(written, hygieneWritten...)
 
-	newlyCited := newlyCitedMembers(theme, existingCited, dropped)
-	cited := len(theme.Members) - len(dropped)
-	whatChanged := fmt.Sprintf("new theme compiled from %d learnings", cited)
+	total := len(composed.Sources)
+	whatChanged := fmt.Sprintf("new theme synthesized from %d learnings", len(composed.Added))
 	if len(existingCited) > 0 {
-		whatChanged = fmt.Sprintf("%d learnings added (%d cited total)", len(newlyCited), cited)
+		whatChanged = fmt.Sprintf("%d learnings synthesized into the article (%d cited total)", len(composed.Added), total)
+	}
+	if len(composed.Held) > 0 {
+		whatChanged += fmt.Sprintf("; %d more held for a later run", len(composed.Held))
 	}
 	article := ReviewQueueArticle{
-		Title:         theme.Name,
-		Path:          articlePath,
-		WhatChanged:   whatChanged,
-		NewlyCited:    newlyCited,
-		TotalCited:    cited,
-		Supersessions: renderSupersessionPairs(theme.Supersessions),
-		Lint:          input.Lint[theme.Name],
-		ConfidenceAvg: themeConfidenceAvg(theme.Decisions),
-		Decisions:     theme.Decisions,
-		Dropped:       dropped,
-		SkippedFiles:  sortedBoolKeys(skip),
+		Title:          theme.Name,
+		Path:           articlePath,
+		WhatChanged:    whatChanged,
+		NewlyCited:     composed.Added,
+		TotalCited:     total,
+		Supersessions:  renderSupersessionPairs(theme.Supersessions),
+		Lint:           input.Lint[theme.Name],
+		ConfidenceAvg:  themeConfidenceAvg(theme.Decisions),
+		Decisions:      theme.Decisions,
+		Dropped:        composed.Dropped,
+		SkippedFiles:   sortedBoolKeys(skip),
+		Held:           composed.Held,
+		Conflicts:      composed.Conflicts,
+		Proposals:      renderProposals(composed.Proposals),
+		SynthesisModel: composed.Model,
 	}
 	return written, article, nil
 }
 
-// newlyCitedMembers returns the theme's member identities that are neither
-// already cited by the existing article nor dropped at the sanitization
-// gate, in theme-member order.
-func newlyCitedMembers(theme Theme, existingCited, dropped []string) []string {
-	droppedSet := make(map[string]bool, len(dropped))
-	for _, id := range dropped {
-		droppedSet[id] = true
+// renderProposals renders supersession proposals as
+// "<successor> supersedes <target>: <rationale>" lines for the PR body.
+func renderProposals(proposals []SupersessionProposal) []string {
+	var out []string
+	for _, p := range proposals {
+		out = append(out, fmt.Sprintf("%s supersedes %s: %s", p.Successor, p.Target, p.Rationale))
 	}
-	existing := make(map[string]bool, len(existingCited))
-	for _, id := range existingCited {
-		existing[id] = true
-	}
-	var newlyCited []string
-	for _, m := range theme.Members {
-		if !existing[m] && !droppedSet[m] {
-			newlyCited = append(newlyCited, m)
-		}
-	}
-	return newlyCited
+	return out
 }
 
 // applyLearningHygiene applies the theme's supersession hygiene to the
@@ -1738,150 +1802,6 @@ func themeConfidenceAvg(decisions []AssignmentDecision) float64 {
 	return sum / float64(len(decisions))
 }
 
-// RenderDraftArticle renders one theme's compiled article at draft tier
-// (FR-012): YAML frontmatter (tier, compiled_by, sources, topic) plus
-// one `## <identity>` section per kept member's information text. The
-// render is deterministic — no timestamps — so the update path's
-// emptiness check is a plain content comparison against the branch's
-// article (SC-004: an unchanged render must not produce a commit).
-//
-// The sanitization gate (FR-013) scans every member's full text with
-// sanitize.Scan; a member with critical/high findings — or with no
-// text, or whose scrubbed body is empty — is dropped from the article
-// and returned in dropped so the PR body can note it. Kept member
-// content is scrubbed of HTML comments and data: URIs before it enters
-// the article (the contract's synthesis-content rule: the compiled
-// article is the synthesis output, so it omits exactly what a synthesis
-// prompt would). A render where every member dropped returns "" —
-// callers must not write that over an existing article.
-func RenderDraftArticle(theme Theme, texts map[string]string, tier string) (string, []string, error) {
-	if err := GuardDistillTier(tier); err != nil {
-		return "", nil, err
-	}
-	sections, cited, dropped, err := renderMemberSections(theme.Members, texts)
-	if err != nil {
-		return "", nil, err
-	}
-	if len(sections) == 0 {
-		return "", dropped, nil
-	}
-	var sb strings.Builder
-	sb.WriteString("---\n")
-	fmt.Fprintf(&sb, "tier: %s\n", tier)
-	fmt.Fprintf(&sb, "compiled_by: %s\n", distillCompiledBy)
-	sb.WriteString("sources:\n")
-	for _, id := range cited {
-		fmt.Fprintf(&sb, "  - %s\n", id)
-	}
-	fmt.Fprintf(&sb, "topic: %s\n", theme.Name)
-	sb.WriteString("---\n\n")
-	for _, s := range sections {
-		sb.WriteString(s)
-		sb.WriteString("\n\n")
-	}
-	return sb.String(), dropped, nil
-}
-
-// renderMemberSections renders each member's "## <id>" section through
-// the sanitization gate (see RenderDraftArticle), returning the
-// sections, the identities they cite, and the dropped identities.
-func renderMemberSections(members []string, texts map[string]string) (sections, cited, dropped []string, err error) {
-	for _, member := range members {
-		text, ok := texts[member]
-		if !ok {
-			dropped = append(dropped, member)
-			continue
-		}
-		scanned, err := sanitize.Scan(sanitize.ScanInput{
-			Content:    text,
-			SourceID:   "dewey-distill",
-			DocumentID: distillLearningsPrefix + member + ".md",
-			SourceType: "disk",
-		}, sanitize.ScanConfig{Mode: sanitize.ModeStrict})
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("distill rolling pr: sanitize %s: %w", member, err)
-		}
-		if sanitize.HasBlockingFindings(scanned.Findings) {
-			dropped = append(dropped, member)
-			continue
-		}
-		body := stripUnsafeLearningContent(bodyAfterFrontmatter(text))
-		if body == "" {
-			dropped = append(dropped, member)
-			continue
-		}
-		sections = append(sections, "## "+member+"\n\n"+body)
-		cited = append(cited, member)
-	}
-	return sections, cited, dropped, nil
-}
-
-// RenderThemeArticle renders a theme onto the article it joins (#295).
-// With no base (a new theme, or an article not yet on the branch) it is
-// RenderDraftArticle. Otherwise the base is kept: its body stays as is,
-// and only members it does not already cite are appended as sections,
-// their identities added to its sources. Its other frontmatter keys
-// stay, and tier is set to draft — the added material is unreviewed, and
-// the PR's human merge is the promotion. A base already citing every
-// member is returned unchanged, so a re-run makes no commit. The result
-// must cite everything the base cited; a render that would drop a
-// citation is refused, never written.
-func RenderThemeArticle(base string, theme Theme, texts map[string]string, tier string) (string, []string, error) {
-	if strings.TrimSpace(base) == "" {
-		return RenderDraftArticle(theme, texts, tier)
-	}
-	if err := GuardDistillTier(tier); err != nil {
-		return "", nil, err
-	}
-	baseCited := parseArticleSources(base)
-	already := make(map[string]bool, len(baseCited))
-	for _, id := range baseCited {
-		already[id] = true
-	}
-	var fresh []string
-	for _, m := range theme.Members {
-		if !already[m] {
-			fresh = append(fresh, m)
-		}
-	}
-	sections, cited, dropped, err := renderMemberSections(fresh, texts)
-	if err != nil {
-		return "", nil, err
-	}
-	if len(sections) == 0 {
-		return base, dropped, nil
-	}
-	sources := append(append([]string(nil), baseCited...), cited...)
-	front, body, ok := splitFrontmatter(base)
-	if !ok {
-		// No frontmatter: the whole base is body; give it one.
-		front, body = "topic: "+theme.Name, base
-	}
-	front = setFrontmatterLine(front, "tier", "tier: "+tier)
-	front = setFrontmatterLine(front, "sources", renderSourcesBlock(sources))
-	var sb strings.Builder
-	sb.WriteString("---\n")
-	sb.WriteString(front)
-	sb.WriteString("\n---\n\n")
-	sb.WriteString(strings.TrimRight(body, "\n"))
-	sb.WriteString("\n\n")
-	for _, s := range sections {
-		sb.WriteString(s)
-		sb.WriteString("\n\n")
-	}
-	out := sb.String()
-	got := make(map[string]bool)
-	for _, id := range parseArticleSources(out) {
-		got[id] = true
-	}
-	for _, id := range baseCited {
-		if !got[id] {
-			return "", nil, fmt.Errorf("distill rolling pr: render of %s would drop cited source %s; refusing to rewrite the article", theme.Name, id)
-		}
-	}
-	return out, dropped, nil
-}
-
 // splitFrontmatter splits a markdown document into its YAML frontmatter
 // (without the fences) and its body, reporting false when the document
 // has no terminated frontmatter.
@@ -1986,7 +1906,13 @@ func RenderReviewQueueBody(articles []ReviewQueueArticle) string {
 		if a.WhatChanged != "" {
 			fmt.Fprintf(&sb, "**What changed**: %s\n", escapeMarkdown(a.WhatChanged))
 		}
+		if a.SynthesisModel != "" {
+			fmt.Fprintf(&sb, "**Synthesized by**: `%s`\n", escapeMarkdown(a.SynthesisModel))
+		}
+		writeConflicts(&sb, a)
 		writeNewlyCited(&sb, a)
+		writeBacktickedList(&sb, "Held for a later run", a.Held)
+		writeBacktickedList(&sb, "Proposed supersessions", a.Proposals)
 		writeBacktickedList(&sb, "Supersessions", a.Supersessions)
 		writeBacktickedList(&sb, "Lint", a.Lint)
 		writeConfidence(&sb, a)
@@ -2000,6 +1926,26 @@ func RenderReviewQueueBody(articles []ReviewQueueArticle) string {
 		sb.WriteString("\n")
 	}
 	return capReviewQueueBody(sb.String())
+}
+
+// writeConflicts renders the synthesized article's Open Conflicts lines
+// first, so the reviewer starts with what the synthesis could not
+// resolve; truncated at 100 lines.
+func writeConflicts(sb *strings.Builder, a ReviewQueueArticle) {
+	if len(a.Conflicts) == 0 {
+		return
+	}
+	sb.WriteString("**Open conflicts** (review these first):\n")
+	shown := a.Conflicts
+	if len(shown) > maxReviewQueueListItems {
+		shown = shown[:maxReviewQueueListItems]
+	}
+	for _, line := range shown {
+		fmt.Fprintf(sb, "> %s\n", escapeMarkdown(strings.TrimLeft(line, "-* ")))
+	}
+	if len(a.Conflicts) > maxReviewQueueListItems {
+		fmt.Fprintf(sb, "> … %d more lines in the article's Open Conflicts section\n", len(a.Conflicts)-maxReviewQueueListItems)
+	}
 }
 
 // writeNewlyCited renders the **Newly cited** line: `learning/<id>`

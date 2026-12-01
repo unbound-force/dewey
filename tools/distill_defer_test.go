@@ -147,7 +147,7 @@ func setDistillMinThemeSize(t *testing.T, n string) {
 func TestDistillRun_MinThemeSizeDefersSmallNewThemes(t *testing.T) {
 	setDistillMinThemeSize(t, "2")
 	vault, ids := distillRunFixture(t)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 	runID := scopeRunID(t, d)
 
 	res, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{RunID: runID})
@@ -211,7 +211,7 @@ func TestDistillGroupLearners_DeprecatedInScopeDefers(t *testing.T) {
 	dir, _ := initDistillFixtureRepo(t)
 	group := func() distillGroupResult {
 		t.Helper()
-		d := NewDistill(nil, nil, dir)
+		d := NewDistill(nil, nil, testSynth{}, dir)
 		res, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{InScope: expectedFixtureInScope()})
 		if err != nil {
 			t.Fatalf("GroupLearners returned err %v", err)
@@ -275,7 +275,7 @@ func TestDistillRun_EveryThemeDeferredIsNoOp(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			setDistillMinThemeSize(t, "3")
 			vault, _ := distillRunFixture(t)
-			d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+			d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 			runID := scopeRunID(t, d)
 			if _, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{RunID: runID}); err != nil {
 				t.Fatalf("GroupLearners returned err %v", err)

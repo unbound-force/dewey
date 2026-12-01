@@ -1305,7 +1305,14 @@ func (e *gitEnv) writeThemeFiles(ctx context.Context, theme Theme, input Rolling
 		if err != nil {
 			return nil, ReviewQueueArticle{}, err
 		}
-		composed = composedArticle{Sources: sel.baseCited, Dropped: sel.dropped}
+		// The learnings this run would have synthesized stay pending, and
+		// the body names them: the PR a human is editing is the one
+		// where pending work matters most (FR-013).
+		pending := make([]string, 0, len(sel.fresh)+len(sel.held))
+		for _, l := range sel.fresh {
+			pending = append(pending, l.ID)
+		}
+		composed = composedArticle{Sources: sel.baseCited, Held: append(pending, sel.held...), Dropped: sel.dropped}
 	} else {
 		composed, err = composeThemeArticle(ctx, e.synth, base, theme, input.Texts, e.maxNew, e.now())
 		if err != nil {
@@ -1332,6 +1339,9 @@ func (e *gitEnv) writeThemeFiles(ctx context.Context, theme Theme, input Rolling
 	}
 	if len(composed.Held) > 0 {
 		whatChanged += fmt.Sprintf("; %d more held for a later run", len(composed.Held))
+	}
+	if skip[articlePath] {
+		whatChanged = fmt.Sprintf("human edit preserved, not synthesized; %d learnings held for a later run", len(composed.Held))
 	}
 	article := ReviewQueueArticle{
 		Title:          theme.Name,

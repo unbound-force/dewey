@@ -8938,8 +8938,8 @@ func TestInitCmd_PreservesNonMapDeweyLikeCommand(t *testing.T) {
 }
 
 // TestDoctorCmd_DistillGroupingCalibration verifies the Embedding Layer
-// section reports the distill grouping threshold, tie margin, and
-// minimum theme size with their sources, the recalibration note, and
+// section reports the distill grouping threshold, tie margin, minimum
+// theme size, and per-run new-learning cap with their sources, the recalibration note, and
 // invalid values as WARN.
 func TestDoctorCmd_DistillGroupingCalibration(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -8948,7 +8948,7 @@ func TestDoctorCmd_DistillGroupingCalibration(t *testing.T) {
 		t.Fatalf("mkdir .uf/dewey: %v", err)
 	}
 	cfgPath := filepath.Join(deweyDir, "config.yaml")
-	if err := os.WriteFile(cfgPath, []byte("distill:\n  similarity_threshold: 0.62\n  tie_margin: 0.5\n  min_theme_size: 3\n"), 0o644); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("distill:\n  similarity_threshold: 0.62\n  tie_margin: 0.5\n  min_theme_size: 3\n  max_new_per_theme: 7\n"), 0o644); err != nil {
 		t.Fatalf("write config.yaml: %v", err)
 	}
 	// Isolate from developer's global config (~/.config/dewey/config.yaml).
@@ -8963,6 +8963,7 @@ func TestDoctorCmd_DistillGroupingCalibration(t *testing.T) {
 		"similarity_threshold=0.62 (" + cfgPath + ")",
 		"tie_margin=0.05 (default)",
 		"min_theme_size=3 (" + cfgPath + ")",
+		"max_new_per_theme=7 (" + cfgPath + ")",
 		"recalibrate distill.similarity_threshold and distill.tie_margin when embedding.model changes",
 		"distill.tie_margin 0.5 is outside [0,0.5)",
 	} {

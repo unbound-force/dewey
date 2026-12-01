@@ -51,10 +51,13 @@ func TestManageRollingPRs_CreateKeepsExistingArticle(t *testing.T) {
 	}
 	branch := AssignThemeBranches([]string{"auth"})["auth"]
 	got := remoteFile(t, vault, branch, articlePath)
-	for _, want := range []string{"Validated prose a human reviewed.", "# Auth", "[" + alice + "]", "Alice's auth learning.", "tier: draft", "compiled_by: dewey-distill-auto", "synthesis_model: test-model"} {
+	for _, want := range []string{"Validated prose a human reviewed.", "# Auth", "Alice's auth learning.", "tier: draft", "compiled_by: dewey-distill-auto", "synthesis_model: test-model"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("article missing %q:\n%s", want, got)
 		}
+	}
+	if !citesInBody(got, alice) {
+		t.Errorf("article body does not cite %s:\n%s", alice, got)
 	}
 	if srcs := parseArticleSources(got); !reflect.DeepEqual(srcs, []string{"auth-20250101T000001-old", alice}) {
 		t.Errorf("sources = %v, want the old source plus %s", srcs, alice)

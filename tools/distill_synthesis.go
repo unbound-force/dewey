@@ -98,6 +98,11 @@ func selectFreshLearnings(base string, theme Theme, texts map[string]string, max
 // gate (FR-013): a member with critical/high findings, with no text, or
 // whose scrubbed body is empty is dropped. Kept bodies are scrubbed of
 // HTML comments and data: URIs before they reach a prompt.
+//
+// A scanner error is run-fatal by design, not a per-theme skip: it is an
+// internal failure, not a finding about the learning, so the rest of the
+// run would hit it too and dropping the member would hide it. Only
+// themeSynthesisError (a model or verification failure) skips one theme.
 func sanitizeMembers(members []string, texts map[string]string) (kept []freshLearning, dropped []string, err error) {
 	for _, member := range members {
 		text, ok := texts[member]

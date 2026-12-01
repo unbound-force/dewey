@@ -495,22 +495,12 @@ func (d *Distill) RollingPR(ctx context.Context, req *mcp.CallToolRequest, input
 	// Rolling PRs carry synthesized articles (#328): a real run needs an
 	// available synthesizer and refuses up front, before recording a run
 	// or touching a branch. A dry run previews without one.
-	if !input.DryRun && (d.synth == nil || !d.synth.Available()) {
-		return errorResult("rolling_pr: " + synthesisUnavailableReason(d.synth) +
-			"; rolling PRs carry synthesized articles, so configure synthesis in config.yaml (see dewey doctor) and run again"), nil, nil
+	if res := rollingSynthGuard(input.DryRun, d.synth); res != nil {
+		return res, nil, nil
 	}
-	themes := input.Themes
-	var deferred []DeferredTheme
-	if input.RunID != "" {
-		state, err := d.loadFreshRun(ctx, input.RunID)
-		if err != nil {
-			return errorResult("rolling_pr: " + err.Error()), nil, nil
-		}
-		if state.Grouping == nil {
-			return errorResult(fmt.Sprintf("rolling_pr: run %s has no themes yet — call group_learners with this run_id first", state.RunID)), nil, nil
-		}
-		themes = state.Grouping.Themes
-		deferred = state.Grouping.Deferred
+	themes, deferred, res := d.resolveRollingThemes(ctx, input.RunID, input.Themes)
+	if res != nil {
+		return res, nil, nil
 	}
 	if len(themes) == 0 {
 		return d.emptyThemesResult(input, deferred)
@@ -585,6 +575,39 @@ func (d *Distill) RollingPR(ctx context.Context, req *mcp.CallToolRequest, input
 		return errorResult(fmt.Sprintf("%v (run artifact %s records the %d theme(s) finished before the failure)", runErr, artifact, rec.completed())), nil, nil
 	}
 	return rollingPRResult(results, artifact, len(deferred))
+}
+
+// rollingSynthGuard refuses a real rolling_pr run that has no available
+// synthesizer (#328): rolling PRs carry synthesized articles, so a run
+// without one could only produce the raw-append PRs the design removed.
+// A dry run previews without one. A nil result means the run may proceed.
+func rollingSynthGuard(dryRun bool, synth llm.Synthesizer) *mcp.CallToolResult {
+	if dryRun {
+		return nil
+	}
+	if synth != nil && synth.Available() {
+		return nil
+	}
+	return errorResult("rolling_pr: " + synthesisUnavailableReason(synth) +
+		"; rolling PRs carry synthesized articles, so configure synthesis in config.yaml (see dewey doctor) and run again")
+}
+
+// resolveRollingThemes resolves the themes a rolling_pr run manages: the
+// server-side run state when run_id is set (the supported input), or the
+// deprecated inline themes otherwise. A non-nil result is a refusal —
+// the run could not be loaded, or its grouping holds no themes yet.
+func (d *Distill) resolveRollingThemes(ctx context.Context, runID string, themes []Theme) ([]Theme, []DeferredTheme, *mcp.CallToolResult) {
+	if runID == "" {
+		return themes, nil, nil
+	}
+	state, err := d.loadFreshRun(ctx, runID)
+	if err != nil {
+		return nil, nil, errorResult("rolling_pr: " + err.Error())
+	}
+	if state.Grouping == nil {
+		return nil, nil, errorResult(fmt.Sprintf("rolling_pr: run %s has no themes yet — call group_learners with this run_id first", state.RunID))
+	}
+	return state.Grouping.Themes, state.Grouping.Deferred, nil
 }
 
 // emptyThemesResult ends a rolling_pr call whose grouping holds no

@@ -239,8 +239,12 @@ func TestManageRollingPRs_RequiresSynthesizer(t *testing.T) {
 		t.Fatalf("err = %v, want refusal without a synthesizer", err)
 	}
 	input.DryRun = true
-	if _, err := ManageRollingPRs(context.Background(), RollingPROptions{VaultDir: vault, GhRunner: newFakeGH(t, 1)}, input); err != nil {
+	results, err := ManageRollingPRs(context.Background(), RollingPROptions{VaultDir: vault, GhRunner: newFakeGH(t, 1)}, input)
+	if err != nil {
 		t.Fatalf("dry run without a synthesizer: %v", err)
+	}
+	if len(results) != 1 || results[0].State != RollingPRWouldCreate || results[0].PRNumber != 0 {
+		t.Fatalf("dry-run results = %+v; want one WouldCreate preview without a PR", results)
 	}
 }
 
@@ -288,6 +292,192 @@ func TestResolveDistillGroupingConfig_MaxNewPerTheme(t *testing.T) {
 	bad := writeDistillConfig(t, filepath.Join(root, "bad"), "distill:\n  max_new_per_theme: 2.5\n")
 	if cfg := resolveDistillGroupingConfig(bad, ""); cfg.MaxNewPerTheme != defaultMaxNewPerTheme || len(cfg.Warnings) != 1 {
 		t.Errorf("invalid = %d, warnings %v; want the default and one warning", cfg.MaxNewPerTheme, cfg.Warnings)
+	}
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"zero", "0"},
+		{"negative", "-3"},
+		{"past the cap", "10001"},
+	} {
+		dir := writeDistillConfig(t, filepath.Join(root, tc.name), "distill:\n  max_new_per_theme: "+tc.value+"\n")
+		if cfg := resolveDistillGroupingConfig(dir, ""); cfg.MaxNewPerTheme != defaultMaxNewPerTheme || len(cfg.Warnings) != 1 {
+			t.Errorf("%s: cap = %d, warnings %v; want the default and one warning", tc.name, cfg.MaxNewPerTheme, cfg.Warnings)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{"lower boundary", "1", 1},
+		{"upper boundary", "10000", 10000},
+	} {
+		dir := writeDistillConfig(t, filepath.Join(root, tc.name), "distill:\n  max_new_per_theme: "+tc.value+"\n")
+		if cfg := resolveDistillGroupingConfig(dir, ""); cfg.MaxNewPerTheme != tc.want || len(cfg.Warnings) != 0 {
+			t.Errorf("%s: boundary = %d, warnings %v; want %d with no warnings", tc.name, cfg.MaxNewPerTheme, cfg.Warnings, tc.want)
+		}
+	}
+}
+
+// perThemeSynth fails synthesis for one theme and echoes for the rest,
+// so one run exercises the skipped path alongside a succeeding one.
+type perThemeSynth struct {
+	testSynth
+	failTheme string
+}
+
+func (p *perThemeSynth) Synthesize(ctx context.Context, prompt string) (string, error) {
+	if strings.Contains(prompt, "Topic: "+p.failTheme) {
+		return "", errors.New("model offline")
+	}
+	return echoSynthesis(prompt), nil
+}
+
+// A failing theme must not stop the run: the next theme is still
+// synthesized, its PR opened, and every theme reported.
+func TestManageRollingPRs_SkippedThemeDoesNotStopTheRun(t *testing.T) {
+	texts := synthTexts()
+	texts[synthCarol] = rollingFixtureLearning("db", "Carol's db learning.")
+	vault := initRollingPRFixture(t, texts)
+	gh := newFakeGH(t, 31)
+	var reported []RollingPRResult
+	results, err := ManageRollingPRs(context.Background(),
+		RollingPROptions{Synthesizer: &perThemeSynth{failTheme: "auth"}, Now: fixedNow, VaultDir: vault, GhRunner: gh},
+		RollingPRInput{
+			Themes: []Theme{
+				distillTestTheme("auth", "", synthAlice),
+				distillTestTheme("db", "", synthCarol),
+			},
+			Texts:       texts,
+			OnThemeDone: func(r RollingPRResult) { reported = append(reported, r) },
+		})
+	if err != nil {
+		t.Fatalf("ManageRollingPRs: %v", err)
+	}
+	if len(results) != 2 || results[0].State != RollingPRSkipped || results[1].State != RollingPRCreated {
+		t.Fatalf("results = %+v; want auth skipped and db created", results)
+	}
+	if !strings.Contains(results[0].Reason, "model offline") {
+		t.Errorf("skipped reason = %q; want the provider error", results[0].Reason)
+	}
+	if len(gh.createArgs) != 1 {
+		t.Errorf("createArgs = %v; want exactly the db theme's PR", gh.createArgs)
+	}
+	if len(reported) != 2 {
+		t.Errorf("OnThemeDone fired %d times; want one per theme", len(reported))
+	}
+}
+
+// The update path must leave an open PR exactly as it was when
+// synthesis fails: no body edit, no push, and the PR number still
+// carried in the skipped result.
+func TestManageRollingPRs_SynthesisFailureSkipsUpdate(t *testing.T) {
+	texts := synthTexts()
+	vault := initRollingPRFixture(t, texts)
+	input := RollingPRInput{Themes: []Theme{distillTestTheme("auth", "", synthAlice)}, Texts: texts}
+	if _, err := ManageRollingPRs(context.Background(),
+		RollingPROptions{Synthesizer: testSynth{}, Now: fixedNow, VaultDir: vault, GhRunner: newFakeGH(t, 11)},
+		input); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	branch := AssignThemeBranches([]string{"auth"})["auth"]
+	sha := remoteSHA(t, vault, branch)
+
+	// Bob joins the theme and the provider goes down: the open PR must
+	// come through untouched.
+	gh := newFakeGH(t, 20)
+	gh.listResponses = [][]OpenDistillPR{{{Number: 11, HeadRefName: branch}}}
+	results, err := ManageRollingPRs(context.Background(),
+		RollingPROptions{Synthesizer: testSynth{err: errors.New("model offline")}, Now: fixedNow, VaultDir: vault, GhRunner: gh},
+		RollingPRInput{Themes: []Theme{distillTestTheme("auth", "", synthAlice, synthBob)}, Texts: texts})
+	if err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	if len(results) != 1 || results[0].State != RollingPRSkipped || results[0].PRNumber != 11 {
+		t.Fatalf("results = %+v; want one skipped result carrying PR 11", results)
+	}
+	if !strings.Contains(results[0].Reason, "model offline") {
+		t.Errorf("skipped reason = %q; want the provider error", results[0].Reason)
+	}
+	if len(gh.editBodies) != 0 {
+		t.Errorf("a skipped update edited the PR body: %v", gh.editBodies)
+	}
+	for _, call := range gh.calls {
+		if call != "list" {
+			t.Errorf("a skipped update issued gh %q; want list only", call)
+		}
+	}
+	if after := remoteSHA(t, vault, branch); after != sha {
+		t.Errorf("a skipped update moved the remote %s → %s", sha, after)
+	}
+}
+
+// The structured result reports how many new learnings were held for a
+// later run (past the cap or uncited), not just the PR body.
+func TestManageRollingPRs_ResultReportsHeld(t *testing.T) {
+	texts := synthTexts()
+	vault := initRollingPRFixture(t, texts)
+	results, err := ManageRollingPRs(context.Background(),
+		RollingPROptions{Synthesizer: testSynth{}, MaxNewPerTheme: 1, Now: fixedNow, VaultDir: vault, GhRunner: newFakeGH(t, 41)},
+		RollingPRInput{Themes: []Theme{distillTestTheme("auth", "", synthAlice, synthBob, synthCarol)}, Texts: texts})
+	if err != nil {
+		t.Fatalf("ManageRollingPRs: %v", err)
+	}
+	if len(results) != 1 || results[0].State != RollingPRCreated {
+		t.Fatalf("results = %+v; want one created result", results)
+	}
+	if results[0].Held != 2 {
+		t.Fatalf("Held = %d; want 2 (bob and carol past the cap)", results[0].Held)
+	}
+}
+
+// A base article without frontmatter is still revisable: the pipeline
+// synthesizes the topic line and keeps the hand-written text.
+func TestComposeThemeArticle_BaseWithoutFrontmatter(t *testing.T) {
+	base := "# Auth\n\nHand-written prose a human reviewed.\n"
+	got, err := composeThemeArticle(context.Background(), testSynth{}, base, distillTestTheme("auth", "", synthAlice), synthTexts(), 0, fixedNow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"topic: auth\n", "tier: draft\n", "synthesis_model: test-model\n",
+		"# Auth\n", "Hand-written prose a human reviewed.", "[" + synthAlice + "]",
+	} {
+		if !strings.Contains(got.Content, want) {
+			t.Errorf("article missing %q:\n%s", want, got.Content)
+		}
+	}
+}
+
+// An identity cited in the base body counts as citable even when the
+// frontmatter's sources list omits it.
+func TestCitableIdentities_IncludesBaseBodyCitations(t *testing.T) {
+	sel := themeSelection{
+		baseCited: []string{synthOld},
+		fresh:     []freshLearning{{ID: synthAlice, Category: "pattern", Body: "Alice's auth learning."}},
+	}
+	allowed := citableIdentities(sel, "Held while ["+synthBob+"] was current.")
+	for _, id := range []string{synthOld, synthBob, synthAlice} {
+		if !allowed[id] {
+			t.Errorf("allowed = %v; missing %s", allowed, id)
+		}
+	}
+	if len(allowed) != 3 {
+		t.Errorf("allowed = %v; want exactly three identities", allowed)
+	}
+}
+
+// A model id unsafe for frontmatter is omitted rather than written.
+func TestComposeFrontmatter_UnsafeModelOmitted(t *testing.T) {
+	unsafe := composeFrontmatter("topic: auth\n", "auth", "bad\nmodel: injection", []string{synthAlice}, fixedNow())
+	if strings.Contains(unsafe, "synthesis_model") {
+		t.Errorf("frontmatter = %q; want the unsafe model omitted", unsafe)
+	}
+	safe := composeFrontmatter("topic: auth\n", "auth", "test-model", []string{synthAlice}, fixedNow())
+	if !strings.Contains(safe, "synthesis_model: test-model") {
+		t.Errorf("frontmatter = %q; want the model recorded", safe)
 	}
 }
 

@@ -314,6 +314,7 @@ func TestDistillScope_BacklogFromInvalidDateFailsClosed(t *testing.T) {
 // mutation happens, and no run artifact is recorded — the preview result
 // is the run's entire output.
 func TestDistillRollingPR_DryRunPreviewNoArtifact(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	const alice = "auth-20260101T000001-alice"
 	texts := map[string]string{alice: rollingFixtureLearning("auth", "Alice's auth learning.")}
 	vault := initRollingPRFixture(t, texts)
@@ -352,6 +353,7 @@ func TestDistillRollingPR_DryRunPreviewNoArtifact(t *testing.T) {
 // the FR-021 run artifact recorded server-side with the themes and
 // touched branches.
 func TestDistillRollingPR_TwoThemesRunArtifact(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	const alice = "auth-20260101T000001-alice"
 	const bob = "auth-20260101T000002-bob"
 	const carol = "db-20260101T000003-carol"

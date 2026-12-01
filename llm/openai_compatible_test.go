@@ -465,3 +465,63 @@ func TestIsLoopbackHost_MatchesOpenAicompatSemantics(t *testing.T) {
 		}
 	}
 }
+
+// TestOpenAICompatibleSynthesizer_MaxCompletionTokensFallback: a model
+// that rejects max_tokens (GPT-5 and later answer HTTP 400 asking for
+// max_completion_tokens) gets the request again with
+// max_completion_tokens, and later calls send it straight away.
+func TestOpenAICompatibleSynthesizer_MaxCompletionTokensFallback(t *testing.T) {
+	var seen []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		seen = append(seen, req)
+		if _, ok := req["max_tokens"]; ok {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	s := newTestOpenAISynth(t, srv.URL+"/v1")
+	for i := 0; i < 2; i++ {
+		if text, err := s.Synthesize(context.Background(), "p"); err != nil || text != "ok" {
+			t.Fatalf("call %d: text %q, err %v", i, text, err)
+		}
+	}
+	if len(seen) != 3 {
+		t.Fatalf("sent %d requests, want 3 (rejected, resent, then direct)", len(seen))
+	}
+	for i, req := range seen[1:] {
+		if _, ok := req["max_tokens"]; ok {
+			t.Errorf("request %d still sends max_tokens", i+1)
+		}
+		if got, _ := req["max_completion_tokens"].(float64); got != 1234 {
+			t.Errorf("request %d max_completion_tokens = %v, want 1234", i+1, req["max_completion_tokens"])
+		}
+	}
+}
+
+// TestOpenAICompatibleSynthesizer_OtherBadRequestNotResent: an HTTP 400
+// for any other reason is reported, not resent.
+func TestOpenAICompatibleSynthesizer_OtherBadRequestNotResent(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"context length exceeded"}}`))
+	}))
+	defer srv.Close()
+
+	s := newTestOpenAISynth(t, srv.URL+"/v1")
+	if _, err := s.Synthesize(context.Background(), "p"); err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("err = %v, want the HTTP 400 reported", err)
+	}
+	if calls != 1 {
+		t.Errorf("sent %d requests, want 1", calls)
+	}
+}

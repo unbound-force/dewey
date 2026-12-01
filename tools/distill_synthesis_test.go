@@ -290,3 +290,27 @@ func TestResolveDistillGroupingConfig_MaxNewPerTheme(t *testing.T) {
 		t.Errorf("invalid = %d, warnings %v; want the default and one warning", cfg.MaxNewPerTheme, cfg.Warnings)
 	}
 }
+
+// A bracketed numeric range quoted from a learning ("expected files in
+// [71-75]") matches the legacy {tag}-{N} identity shape but is prose, not
+// a citation: it must not fail verification. An unknown identity that
+// starts with a letter is still refused. Seen on the hub benchmark, where
+// it rejected three models' change-management articles.
+func TestComposeThemeArticle_NumericBracketsAreNotCitations(t *testing.T) {
+	theme := distillTestTheme("auth", "", synthAlice)
+	got, err := composeThemeArticle(context.Background(),
+		testSynth{out: "The count check expected files in [71-75] but saw 76. [" + synthAlice + "]\n"},
+		"", theme, synthTexts(), 0, fixedNow())
+	if err != nil {
+		t.Fatalf("a numeric range was treated as a citation: %v", err)
+	}
+	if !reflect.DeepEqual(got.Added, []string{synthAlice}) {
+		t.Errorf("added = %v, want [%s]", got.Added, synthAlice)
+	}
+	_, err = composeThemeArticle(context.Background(),
+		testSynth{out: "A claim. [" + synthAlice + "] Another. [auth-10]\n"},
+		"", theme, synthTexts(), 0, fixedNow())
+	if se, ok := asThemeSynthesisError(err); !ok || !strings.Contains(se.reason, "auth-10") {
+		t.Errorf("err = %v, want the unknown legacy identity auth-10 refused", err)
+	}
+}

@@ -224,6 +224,9 @@ func composeThemeArticle(ctx context.Context, synth llm.Synthesizer, base string
 	_, groups := scanBrackets(body)
 	cited := make(map[string]bool)
 	for _, id := range citationIdentities(groups) {
+		if !allowed[id] && !looksLikeCitation(id) {
+			continue // a bracketed range or number quoted from a learning, e.g. [71-75]
+		}
 		if !allowed[id] {
 			return composedArticle{}, &themeSynthesisError{theme: theme.Name,
 				reason: fmt.Sprintf("the synthesized article cites %s, which is not a learning of this theme", id)}
@@ -283,6 +286,15 @@ func composeThemeArticle(ctx context.Context, synth llm.Synthesizer, base string
 
 // splitTitle splits a leading "# " title line off body, returning ""
 // and body unchanged when body does not start with one.
+// looksLikeCitation reports whether a bracketed identity-shaped token is
+// meant as a citation. Learning tags start with a letter, so a token
+// such as "71-75" (a numeric range quoted from a learning's text, which
+// the legacy {tag}-{N} identity form also matches) is prose, not a
+// citation, and must not fail verification.
+func looksLikeCitation(id string) bool {
+	return id != "" && id[0] >= 'a' && id[0] <= 'z'
+}
+
 func splitTitle(body string) (title, rest string) {
 	trimmed := strings.TrimLeft(body, "\n")
 	if !strings.HasPrefix(trimmed, "# ") {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -59,13 +60,19 @@ type OpenAICompatibleSynthesizer struct {
 	// shorten them to exercise retry behavior without real waits.
 	baseDelay time.Duration
 	maxDelay  time.Duration
+	// completionTokens is set once the provider has rejected max_tokens,
+	// so later requests send max_completion_tokens straight away.
+	completionTokens atomic.Bool
 }
 
 // openAIChatRequest is the OpenAI chat-completions request body.
 type openAIChatRequest struct {
 	Model     string              `json:"model"`
 	Messages  []openAIChatMessage `json:"messages"`
-	MaxTokens int                 `json:"max_tokens"`
+	MaxTokens int                 `json:"max_tokens,omitempty"`
+	// MaxCompletionTokens replaces max_tokens for models that reject it
+	// (OpenAI's GPT-5 and later, served directly or through a gateway).
+	MaxCompletionTokens int `json:"max_completion_tokens,omitempty"`
 }
 
 // openAIChatMessage is one message in a chat-completions conversation.
@@ -196,22 +203,19 @@ func (o *OpenAICompatibleSynthesizer) chatURL() string {
 // backoff (honoring Retry-After) and fails loudly when the provider reports
 // the response was truncated for lack of output tokens.
 func (o *OpenAICompatibleSynthesizer) Synthesize(ctx context.Context, prompt string) (string, error) {
-	reqBody := openAIChatRequest{
-		Model: o.model,
-		Messages: []openAIChatMessage{
-			{Role: "user", Content: prompt},
-		},
-		MaxTokens: o.maxTokens,
-	}
-
-	bodyBytes, err := json.Marshal(reqBody)
-	if err != nil {
-		return "", fmt.Errorf("marshal openai-compatible request: %w", err)
-	}
-
-	statusCode, respBody, err := o.doRequestWithRetry(ctx, bodyBytes)
+	statusCode, respBody, err := o.send(ctx, prompt, o.completionTokens.Load())
 	if err != nil {
 		return "", err
+	}
+	// Models such as GPT-5 and later reject max_tokens with HTTP 400 and
+	// ask for max_completion_tokens instead: resend once with it, and
+	// keep using it for this synthesizer.
+	if statusCode == http.StatusBadRequest && !o.completionTokens.Load() && rejectsMaxTokens(respBody) {
+		o.completionTokens.Store(true)
+		statusCode, respBody, err = o.send(ctx, prompt, true)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	if statusCode != http.StatusOK {
@@ -238,6 +242,36 @@ func (o *OpenAICompatibleSynthesizer) Synthesize(ctx context.Context, prompt str
 	}
 
 	return choice.Message.Content, nil
+}
+
+// send builds the chat request for prompt, with the output budget as
+// max_completion_tokens when completionTokens is set and as max_tokens
+// otherwise, and sends it.
+func (o *OpenAICompatibleSynthesizer) send(ctx context.Context, prompt string, completionTokens bool) (int, []byte, error) {
+	reqBody := openAIChatRequest{
+		Model: o.model,
+		Messages: []openAIChatMessage{
+			{Role: "user", Content: prompt},
+		},
+	}
+	if completionTokens {
+		reqBody.MaxCompletionTokens = o.maxTokens
+	} else {
+		reqBody.MaxTokens = o.maxTokens
+	}
+	bodyBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return 0, nil, fmt.Errorf("marshal openai-compatible request: %w", err)
+	}
+	return o.doRequestWithRetry(ctx, bodyBytes)
+}
+
+// rejectsMaxTokens reports whether an HTTP 400 body is the provider
+// refusing max_tokens in favor of max_completion_tokens.
+func rejectsMaxTokens(body []byte) bool {
+	b := string(body)
+	return strings.Contains(b, "max_completion_tokens") ||
+		(strings.Contains(b, "max_tokens") && strings.Contains(strings.ToLower(b), "unsupported parameter"))
 }
 
 // doRequestWithRetry sends the chat request, retrying only HTTP 429 with

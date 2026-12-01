@@ -769,6 +769,7 @@ distill:
   similarity_threshold: 0.5  # optional, default 0.5 — minimum cosine for an assignment, in (0,1)
   tie_margin: 0.05           # optional, default 0.05 — top two candidates within this margin tie, in [0,0.5)
   min_theme_size: 1          # optional, default 1 — fewest learnings a new theme needs to open a PR, a whole number from 1
+  max_new_per_theme: 40      # optional, default 40 — most new learnings synthesized into one article per run, a whole number from 1
 ```
 
 Each field resolves on its own: the per-vault `.uf/dewey/config.yaml` first, then the global `~/.config/dewey/config.yaml` (or `$XDG_CONFIG_HOME/dewey/config.yaml`), then the default. A value outside its range is logged as a warning and falls back to the default; it does not fall through to the global file. A `tie_margin` of `0` makes only identical similarities tie.
@@ -776,6 +777,8 @@ Each field resolves on its own: the per-vault `.uf/dewey/config.yaml` first, the
 The threshold and margin depend on how the embedding model spreads similarities, so **recalibrate them whenever `embedding.model` changes**. A threshold below the model's typical best match means every learning lands on an existing article and no new themes open. `group_learners` records the values it used, and where each came from, in its result's `grouping` field. `dewey doctor` shows them in the Embedding Layer section.
 
 `min_theme_size` keeps a higher threshold from opening a PR per stray learning. A new theme (one with no compiled article yet) with fewer learnings than this is deferred: it opens no PR, and its learnings stay uncited, so the next run picks them up again, when they can join an article or reach the minimum together with newer learnings. Themes that add to an existing article are never deferred. The `group_learners` summary counts the deferred themes and learnings, the run artifact lists the deferred themes, and a run whose every theme is deferred records a no-op (`no_op_reason: every theme deferred below min_theme_size`) instead of opening anything.
+
+`max_new_per_theme` bounds how many new learnings one run synthesizes into a theme's article, so a large backlog does not become one oversized prompt. The rest are listed under "Held for a later run" in the PR body and stay uncited, so the next run picks them up.
 
 #### Global Config
 

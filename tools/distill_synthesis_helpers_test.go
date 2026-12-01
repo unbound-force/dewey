@@ -52,3 +52,12 @@ func echoSynthesis(prompt string) string {
 	}
 	return sb.String()
 }
+
+// citesInBody reports whether article's body (frontmatter excluded)
+// cites id as a well-formed bracketed citation (FR-012): "[<id>]" not
+// glued to a neighbouring word or bracket, so an id in the sources list,
+// in a longer identity, or in a run of brackets does not count.
+func citesInBody(article, id string) bool {
+	pattern := `(^|[^\w\[\]-])\[` + regexp.QuoteMeta(id) + `\]($|[^\w\[\]-])`
+	return regexp.MustCompile(pattern).MatchString(bodyAfterFrontmatter(article))
+}

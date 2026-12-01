@@ -99,6 +99,27 @@ func TestComposeThemeArticle_RevisesExistingArticle(t *testing.T) {
 	}
 }
 
+// A base whose sources use the inline flow style ("sources: [id]") is
+// parsed like the block style: the cited learning is not re-sent, the
+// title survives, and the composed sources keep it ahead of the addition.
+func TestComposeThemeArticle_FlowStyleSourcesBase(t *testing.T) {
+	base := "---\ntier: validated\nsources: [" + synthOld + "]\ntopic: auth\n---\n\n# Auth\n\nValidated prose a human reviewed.\n"
+	synth := &recordingSynth{}
+	got, err := composeThemeArticle(context.Background(), synth, base, distillTestTheme("auth", "x", synthOld, synthAlice), synthTexts(), 0, fixedNow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(synth.prompts) != 1 || strings.Contains(synth.prompts[0], `<learning id="`+synthOld+`"`) {
+		t.Errorf("flow-style source re-sent or synthesis count wrong: %d prompts", len(synth.prompts))
+	}
+	if !reflect.DeepEqual(got.Sources, []string{synthOld, synthAlice}) || !reflect.DeepEqual(got.Added, []string{synthAlice}) {
+		t.Errorf("sources = %v, added = %v; want [%s %s], [%s]", got.Sources, got.Added, synthOld, synthAlice, synthAlice)
+	}
+	if !strings.Contains(got.Content, "# Auth\n") || !citesInBody(got.Content, synthAlice) {
+		t.Errorf("article lost its title or the new citation:\n%s", got.Content)
+	}
+}
+
 // Nothing new: no synthesis call, no content (SC-004 is scope-based).
 func TestComposeThemeArticle_NothingNewSkipsSynthesis(t *testing.T) {
 	got, err := composeThemeArticle(context.Background(), testSynth{err: errors.New("must not be called")}, existingAuthArticle, distillTestTheme("auth", "x", synthOld), synthTexts(), 0, fixedNow())
@@ -259,6 +280,66 @@ func TestDistillRollingPR_RefusesWithoutSynthesizer(t *testing.T) {
 	}
 	if matches, _ := filepath.Glob(filepath.Join(vault, ".uf", "dewey", "distill-runs", "*.json")); len(matches) != 0 {
 		t.Errorf("a refused run recorded artifacts: %v", matches)
+	}
+}
+
+// offlineSynth is configured but not available, with a reason.
+type offlineSynth struct{ testSynth }
+
+func (offlineSynth) Available() bool           { return false }
+func (offlineSynth) UnavailableReason() string { return "synthesis endpoint unreachable" }
+
+// The guard's second arm: a synthesizer that is configured but not
+// available refuses a real run with its own reason, records nothing, and
+// still lets a dry run preview.
+func TestDistillRollingPR_RefusesUnavailableSynthesizer(t *testing.T) {
+	vault, _ := distillRunFixture(t)
+	d := &Distill{synth: offlineSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	runID := scopeRunID(t, d)
+	res, _, err := d.RollingPR(context.Background(), nil, DistillRollingPRInput{RunID: runID})
+	if err != nil || !res.IsError || !strings.Contains(resultText(res), "synthesis endpoint unreachable") {
+		t.Fatalf("want an error result naming the unavailable reason, got %+v, %v", res, err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(vault, ".uf", "dewey", "distill-runs", "*.json")); len(matches) != 0 {
+		t.Errorf("a refused run recorded artifacts: %v", matches)
+	}
+	if res := rollingSynthGuard(true, offlineSynth{}); res != nil {
+		t.Errorf("a dry run was refused: %+v", res)
+	}
+}
+
+// distill.max_new_per_theme from config reaches rolling_pr through the
+// tool handler: with a cap of 1, the two-learning auth theme synthesizes
+// one learning and holds the other.
+func TestDistillRun_MaxNewPerThemeConfigHoldsTheRest(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	writeDistillConfig(t, filepath.Join(xdg, "dewey"), "distill:\n  max_new_per_theme: 1\n")
+	vault, ids := distillRunFixture(t)
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	runID := scopeRunID(t, d)
+	if _, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{RunID: runID}); err != nil {
+		t.Fatalf("GroupLearners: %v", err)
+	}
+	res, _, err := d.RollingPR(context.Background(), nil, DistillRollingPRInput{RunID: runID})
+	if err != nil {
+		t.Fatalf("RollingPR: %v", err)
+	}
+	var payload distillRollingPRResult
+	decodeToolJSON(t, "rolling_pr", res, &payload)
+	var auth *RollingPRResult
+	for i := range payload.Results {
+		if payload.Results[i].Theme == "auth" {
+			auth = &payload.Results[i]
+		}
+	}
+	if auth == nil || auth.Held != 1 {
+		t.Fatalf("auth result = %+v, want one learning held by the configured cap", auth)
+	}
+	branch := AssignThemeBranches([]string{"auth"})["auth"]
+	article := remoteFile(t, vault, branch, distillCompiledPrefix+"auth.md")
+	if !citesInBody(article, ids[0]) || citesInBody(article, ids[1]) {
+		t.Errorf("article should cite %s and hold %s:\n%s", ids[0], ids[1], article)
 	}
 }
 

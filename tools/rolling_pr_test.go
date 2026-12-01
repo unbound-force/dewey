@@ -754,7 +754,7 @@ func TestManageRollingPRs_TwoThemesDraftOnly(t *testing.T) {
 			}
 		}
 		for _, id := range ids {
-			if !strings.Contains(article, "["+id+"]") {
+			if !citesInBody(article, id) {
 				t.Errorf("%s article does not cite member %q:\n%s", theme, id, article)
 			}
 		}
@@ -872,10 +872,10 @@ func TestManageRollingPRs_SecondRunUpdatesPreservesHumanCommit(t *testing.T) {
 		t.Errorf("human commit subject missing from the pushed branch:\n%s", log)
 	}
 	article := remoteFile(t, vault, branch, distillCompiledPrefix+"auth.md")
-	if !strings.Contains(article, "["+bob+"]") {
+	if !citesInBody(article, bob) {
 		t.Errorf("article missing the new member %s:\n%s", bob, article)
 	}
-	if !strings.Contains(article, "["+alice+"]") {
+	if !citesInBody(article, alice) {
 		t.Errorf("article missing the first-run member %s:\n%s", alice, article)
 	}
 	if !strings.Contains(article, "Alice's auth learning.") {
@@ -1066,6 +1066,24 @@ func TestManageRollingPRs_HumanEditNotOverwritten(t *testing.T) {
 	if article := remoteFile(t, vault, branch, articlePath); !strings.Contains(article, "human version") {
 		t.Errorf("the human's article was overwritten:\n%s", article)
 	}
+	// The pending learnings stay visible on the PR the human owns: the
+	// body names them as held, and the result counts them.
+	body := gh2.editBodies[11]
+	for _, want := range []string{
+		"**What changed**: human edit preserved, not synthesized; 2 learnings held for a later run",
+		"**Held for a later run**:",
+		"`" + bob + "`",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "learnings synthesized into the article") {
+		t.Errorf("body claims a synthesis the guard skipped:\n%s", body)
+	}
+	if r.Held != 2 {
+		t.Errorf("Held = %d, want 2 (alice and bob pending behind the human edit)", r.Held)
+	}
 }
 
 // TestManageRollingPRs_SupersessionHygieneWrittenOnCreate covers the
@@ -1162,7 +1180,7 @@ func TestManageRollingPRs_SupersessionGuardedOnUpdate(t *testing.T) {
 		t.Errorf("guarded learning file was rewritten:\n%s", learning)
 	}
 	// The article still gains the new member.
-	if article := remoteFile(t, vault, branch, distillCompiledPrefix+"auth.md"); !strings.Contains(article, "["+bob+"]") {
+	if article := remoteFile(t, vault, branch, distillCompiledPrefix+"auth.md"); !citesInBody(article, bob) {
 		t.Errorf("article missing the new member %s:\n%s", bob, article)
 	}
 	// The pair surfaces in the edited body for a human to apply.

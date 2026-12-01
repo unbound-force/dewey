@@ -266,7 +266,7 @@ func TestDistillGroupLearners_RecordsGroupingConfig(t *testing.T) {
 	dir, _ := initDistillFixtureRepo(t)
 	vaultCfgDir := writeDistillConfig(t, filepath.Join(dir, deweyWorkspaceDir),
 		"distill:\n  similarity_threshold: 0.62\n  tie_margin: 0.8\n")
-	d := NewDistill(nil, nil, dir)
+	d := NewDistill(nil, nil, testSynth{}, dir)
 
 	res, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{InScope: expectedFixtureInScope()})
 	if err != nil {

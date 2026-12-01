@@ -63,7 +63,7 @@ func toolErrorText(t *testing.T, label string, res *mcp.CallToolResult) string {
 // Distill handler without a vault path rejects before any pipeline
 // work rather than dereferencing an empty path.
 func TestDistillScope_VaultPathRequired(t *testing.T) {
-	d := NewDistill(nil, nil, "")
+	d := NewDistill(nil, nil, testSynth{}, "")
 	res, _, err := d.Scope(context.Background(), nil, DistillScopeInput{})
 	if err != nil {
 		t.Fatalf("Scope returned err %v, want error result", err)
@@ -78,7 +78,7 @@ func TestDistillScope_VaultPathRequired(t *testing.T) {
 // no-op signal.
 func TestDistillScope_Fixture(t *testing.T) {
 	dir, _ := initDistillFixtureRepo(t)
-	d := NewDistill(nil, nil, dir)
+	d := NewDistill(nil, nil, testSynth{}, dir)
 
 	res, _, err := d.Scope(context.Background(), nil, DistillScopeInput{})
 	if err != nil {
@@ -123,7 +123,7 @@ func TestDistillScope_EmptyScopeNoOpArtifact(t *testing.T) {
 	// Scope enumerates at the ref: re-point origin/main at the citing commit.
 	git("update-ref", "refs/remotes/origin/main", "HEAD")
 
-	d := NewDistill(nil, nil, dir)
+	d := NewDistill(nil, nil, testSynth{}, dir)
 	res, _, err := d.Scope(context.Background(), nil, DistillScopeInput{})
 	if err != nil {
 		t.Fatalf("Scope returned err %v, want result", err)
@@ -148,7 +148,7 @@ func TestDistillScope_EmptyScopeNoOpArtifact(t *testing.T) {
 // that does not exist is an error result, never a masquerading empty
 // no-op scope.
 func TestDistillScope_BadVaultDir(t *testing.T) {
-	d := NewDistill(nil, nil, filepath.Join(t.TempDir(), "does-not-exist"))
+	d := NewDistill(nil, nil, testSynth{}, filepath.Join(t.TempDir(), "does-not-exist"))
 	res, _, err := d.Scope(context.Background(), nil, DistillScopeInput{})
 	if err != nil {
 		t.Fatalf("Scope returned err %v, want error result", err)
@@ -161,7 +161,7 @@ func TestDistillScope_BadVaultDir(t *testing.T) {
 // TestDistillGroupLearners_VaultPathRequired pins the construction
 // guard for group_learners.
 func TestDistillGroupLearners_VaultPathRequired(t *testing.T) {
-	d := NewDistill(nil, nil, "")
+	d := NewDistill(nil, nil, testSynth{}, "")
 	res, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{InScope: []string{"x"}})
 	if err != nil {
 		t.Fatalf("GroupLearners returned err %v, want error result", err)
@@ -175,7 +175,7 @@ func TestDistillGroupLearners_VaultPathRequired(t *testing.T) {
 // guard: the scope tool exits no-op before grouping, so an empty
 // in_scope here is a caller error.
 func TestDistillGroupLearners_EmptyInScopeRejected(t *testing.T) {
-	d := NewDistill(nil, nil, t.TempDir())
+	d := NewDistill(nil, nil, testSynth{}, t.TempDir())
 	res, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{})
 	if err != nil {
 		t.Fatalf("GroupLearners returned err %v, want error result", err)
@@ -190,7 +190,7 @@ func TestDistillGroupLearners_EmptyInScopeRejected(t *testing.T) {
 // mode, and groups the fixture by tag centroids.
 func TestDistillGroupLearners_TagFallback(t *testing.T) {
 	dir, _ := initDistillFixtureRepo(t)
-	d := NewDistill(nil, nil, dir) // nil embedder selects tag fallback
+	d := NewDistill(nil, nil, testSynth{}, dir) // nil embedder selects tag fallback
 
 	res, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{InScope: expectedFixtureInScope()})
 	if err != nil {
@@ -227,7 +227,7 @@ func TestDistillGroupLearners_TagFallback(t *testing.T) {
 // TestDistillRollingPR_VaultPathRequired pins the construction guard
 // for rolling_pr.
 func TestDistillRollingPR_VaultPathRequired(t *testing.T) {
-	d := NewDistill(nil, nil, "")
+	d := NewDistill(nil, nil, testSynth{}, "")
 	res, _, err := d.RollingPR(context.Background(), nil, DistillRollingPRInput{Themes: []Theme{{Name: "auth"}}})
 	if err != nil {
 		t.Fatalf("RollingPR returned err %v, want error result", err)
@@ -241,7 +241,7 @@ func TestDistillRollingPR_VaultPathRequired(t *testing.T) {
 // guard: the group_learners tool produces the themes this stage
 // consumes, so zero themes is a caller error.
 func TestDistillRollingPR_EmptyThemesRejected(t *testing.T) {
-	d := NewDistill(nil, nil, t.TempDir())
+	d := NewDistill(nil, nil, testSynth{}, t.TempDir())
 	res, _, err := d.RollingPR(context.Background(), nil, DistillRollingPRInput{})
 	if err != nil {
 		t.Fatalf("RollingPR returned err %v, want error result", err)
@@ -258,7 +258,7 @@ func TestDistillRollingPR_EmptyThemesRejected(t *testing.T) {
 // always pass.
 func TestDistillScope_BacklogFromBoundsWindow(t *testing.T) {
 	dir, _ := initDistillFixtureRepo(t)
-	d := NewDistill(nil, nil, dir)
+	d := NewDistill(nil, nil, testSynth{}, dir)
 
 	// The fixture's identities all carry 20260101T0000xx timestamps, so
 	// a 2026-01-01 cutoff keeps the full in-scope set.
@@ -298,7 +298,7 @@ func TestDistillScope_BacklogFromBoundsWindow(t *testing.T) {
 // unbounded or silently empty scope.
 func TestDistillScope_BacklogFromInvalidDateFailsClosed(t *testing.T) {
 	dir, _ := initDistillFixtureRepo(t)
-	d := NewDistill(nil, nil, dir)
+	d := NewDistill(nil, nil, testSynth{}, dir)
 
 	res, _, err := d.Scope(context.Background(), nil, DistillScopeInput{BacklogFrom: "2026/01/01"})
 	if err != nil {
@@ -318,7 +318,7 @@ func TestDistillRollingPR_DryRunPreviewNoArtifact(t *testing.T) {
 	texts := map[string]string{alice: rollingFixtureLearning("auth", "Alice's auth learning.")}
 	vault := initRollingPRFixture(t, texts)
 	gh := newFakeGH(t, 11)
-	d := &Distill{vaultPath: vault, ghRunner: gh}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: gh}
 
 	res, _, err := d.RollingPR(context.Background(), nil, DistillRollingPRInput{
 		Themes: []Theme{distillTestTheme("auth", "", alice)},
@@ -361,7 +361,7 @@ func TestDistillRollingPR_TwoThemesRunArtifact(t *testing.T) {
 		carol: rollingFixtureLearning("db", "Carol's db learning."),
 	}
 	vault := initRollingPRFixture(t, texts)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 
 	res, _, err := d.RollingPR(context.Background(), nil, DistillRollingPRInput{
 		Themes: []Theme{

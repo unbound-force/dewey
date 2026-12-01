@@ -34,6 +34,8 @@ const (
 	// maxMinThemeSize bounds min_theme_size so the float-to-int
 	// conversion is always exact; no real theme threshold comes close.
 	maxMinThemeSize = 10000
+	// maxMaxNewPerTheme bounds max_new_per_theme the same way.
+	maxMaxNewPerTheme = 10000
 )
 
 // distillConfigFile is the subset of config.yaml the distill grouping
@@ -47,6 +49,8 @@ type distillConfigFile struct {
 		// number, so a fractional value warns instead of failing the
 		// decode and silently dropping the whole distill section.
 		MinThemeSize *float64 `yaml:"min_theme_size"`
+		// MaxNewPerTheme is read as a number for the same reason.
+		MaxNewPerTheme *float64 `yaml:"max_new_per_theme"`
 	} `yaml:"distill"`
 }
 
@@ -77,6 +81,13 @@ type DistillGroupingConfig struct {
 	// MinThemeSizeSource names where MinThemeSize came from: a
 	// config.yaml path, or "default".
 	MinThemeSizeSource string `json:"min_theme_size_source"`
+	// MaxNewPerTheme caps how many new learnings one run synthesizes
+	// into a theme's article; the rest stay in scope for a later run
+	// (#328).
+	MaxNewPerTheme int `json:"max_new_per_theme"`
+	// MaxNewPerThemeSource names where MaxNewPerTheme came from: a
+	// config.yaml path, or "default".
+	MaxNewPerThemeSource string `json:"max_new_per_theme_source"`
 	// Warnings lists invalid configured values that fell back to the
 	// default, one human-readable line each.
 	Warnings []string `json:"warnings,omitempty"`
@@ -120,8 +131,10 @@ func resolveDistillGroupingConfig(vaultDir, globalDir string) DistillGroupingCon
 		TieMarginSource:           groupingSourceDefault,
 		MinThemeSize:              defaultMinThemeSize,
 		MinThemeSizeSource:        groupingSourceDefault,
+		MaxNewPerTheme:            defaultMaxNewPerTheme,
+		MaxNewPerThemeSource:      groupingSourceDefault,
 	}
-	var thresholdSet, marginSet, minSizeSet bool
+	var thresholdSet, marginSet, minSizeSet, maxNewSet bool
 	for _, dir := range []string{vaultDir, globalDir} {
 		path, file := readDistillConfigFile(dir)
 		if file == nil {
@@ -141,6 +154,10 @@ func resolveDistillGroupingConfig(vaultDir, globalDir string) DistillGroupingCon
 		if v := file.Distill.MinThemeSize; v != nil && !minSizeSet {
 			minSizeSet = true
 			cfg.setMinThemeSize(path, *v)
+		}
+		if v := file.Distill.MaxNewPerTheme; v != nil && !maxNewSet {
+			maxNewSet = true
+			cfg.setMaxNewPerTheme(path, *v)
 		}
 	}
 	return cfg
@@ -212,4 +229,17 @@ func (c DistillGroupingConfig) apply(opts *GroupOptions) {
 	if c.TieMargin == 0 {
 		opts.TieMargin = exactTieMargin
 	}
+}
+
+// setMaxNewPerTheme takes a configured max_new_per_theme from path, or
+// warns and keeps the default when it is not a whole number from 1 to
+// maxMaxNewPerTheme.
+func (c *DistillGroupingConfig) setMaxNewPerTheme(path string, v float64) {
+	if v >= 1 && v <= maxMaxNewPerTheme && v == math.Trunc(v) {
+		c.MaxNewPerTheme, c.MaxNewPerThemeSource = int(v), path
+		return
+	}
+	c.Warnings = append(c.Warnings, fmt.Sprintf(
+		"%s: distill.max_new_per_theme %v is not a whole number from 1 to %d; using default %v",
+		path, v, maxMaxNewPerTheme, defaultMaxNewPerTheme))
 }

@@ -343,8 +343,8 @@ type ReviewQueueArticle struct {
 	// Decisions carries the per-decision distances behind
 	// ConfidenceAvg.
 	Decisions []AssignmentDecision `json:"decisions,omitempty"`
-	// TotalCited is the article's total citation count after this
-	// run's render (members kept by the sanitization gate).
+	// TotalCited is the article's total source count after this run:
+	// the sources it already cited plus the learnings this run added.
 	TotalCited int `json:"total_cited,omitempty"`
 	// Dropped lists member identities the sanitization gate removed
 	// from the article (FR-013: critical/high findings, missing text);
@@ -357,6 +357,17 @@ type ReviewQueueArticle struct {
 	// (FR-015); the PR is labeled needs-human-resolution and the
 	// remote branch is left untouched.
 	ConflictFiles []string `json:"conflict_files,omitempty"`
+	// Held lists new learnings left in scope for a later run: past the
+	// per-run cap, or not cited by the synthesized article (#328).
+	Held []string `json:"held,omitempty"`
+	// Conflicts lists the synthesized article's Open Conflicts lines,
+	// surfaced so the reviewer reads them first.
+	Conflicts []string `json:"conflicts,omitempty"`
+	// Proposals lists the synthesis's supersession proposals, stripped
+	// from the article: "<successor> supersedes <target>: <rationale>".
+	Proposals []string `json:"proposals,omitempty"`
+	// SynthesisModel names the model that synthesized the article.
+	SynthesisModel string `json:"synthesis_model,omitempty"`
 }
 
 // --- Policy loading (FR-007; contracts/scope.md Policy Exclusions) ---

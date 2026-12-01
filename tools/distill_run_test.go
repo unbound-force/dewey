@@ -58,7 +58,7 @@ func scopeRunID(t *testing.T, d *Distill) string {
 // the rolling_pr artifact records the run as complete.
 func TestDistillRun_RoundTrip(t *testing.T) {
 	vault, ids := distillRunFixture(t)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 
 	runID := scopeRunID(t, d)
 	if !runIDPattern.MatchString(runID) {
@@ -135,7 +135,7 @@ func TestDistillRun_RoundTrip(t *testing.T) {
 // both later stages refuse the run and point back at the scope tool.
 func TestDistillRun_StaleHeadRefused(t *testing.T) {
 	vault, _ := distillRunFixture(t)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 	runID := scopeRunID(t, d)
 
 	writeFixtureFile(t, vault, "README.md", "moved on\n")
@@ -158,7 +158,7 @@ func TestDistillRun_StaleHeadRefused(t *testing.T) {
 // is refused with both sizes named.
 func TestDistillRun_StaleScopeRefused(t *testing.T) {
 	vault, _ := distillRunFixture(t)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 	runID := scopeRunID(t, d)
 
 	writeFixtureFile(t, vault, ".uf/dewey/distill-policy.yaml", "exclude_tags:\n  - db\n")
@@ -189,7 +189,7 @@ func TestDistillRun_BacklogFromReplayed(t *testing.T) {
 		ids[2]: rollingFixtureLearning("db", "Carol's db learning."),
 		ids[3]: rollingFixtureLearning("db", "Dave's later db learning."),
 	})
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 	ctx := context.Background()
 
 	// The bound keeps the three January learnings and drops Dave's.
@@ -246,7 +246,7 @@ func TestDistillRun_BacklogFromReplayed(t *testing.T) {
 // staleness kinds, so callers can tell staleness from other failures.
 func TestDistillRun_CheckRunFreshWrapsSentinel(t *testing.T) {
 	vault, _ := distillRunFixture(t)
-	d := &Distill{vaultPath: vault}
+	d := &Distill{synth: testSynth{}, vaultPath: vault}
 	runID := scopeRunID(t, d)
 	state, err := loadDistillRunState(vault, runID)
 	if err != nil {
@@ -272,7 +272,7 @@ func TestDistillRun_CheckRunFreshWrapsSentinel(t *testing.T) {
 // once, and rolling_pr before group_learners.
 func TestDistillRun_InputErrors(t *testing.T) {
 	vault, ids := distillRunFixture(t)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 	ctx := context.Background()
 
 	cases := []struct {
@@ -316,7 +316,7 @@ func TestDistillRun_InputErrors(t *testing.T) {
 // artifact but no run — there is nothing for later stages to read.
 func TestDistillRun_EmptyScopeRecordsNoRun(t *testing.T) {
 	vault, _ := distillRunFixture(t)
-	d := &Distill{vaultPath: vault}
+	d := &Distill{synth: testSynth{}, vaultPath: vault}
 	// A cutoff before every fixture timestamp empties the scope.
 	res, _, err := d.Scope(context.Background(), nil, DistillScopeInput{BacklogFrom: "2025-12-31"})
 	if err != nil {
@@ -360,7 +360,7 @@ func TestDistillRun_CancelledRunRecordsFinishedThemes(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	gh := &cancellingGH{fakeGH: newFakeGH(t, 11), cancel: cancel}
-	d := &Distill{vaultPath: vault, ghRunner: gh}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: gh}
 
 	res, _, err := d.RollingPR(ctx, nil, DistillRollingPRInput{
 		Themes: []Theme{
@@ -416,7 +416,7 @@ func TestManageRollingPRs_CancelledBeforeThemeStops(t *testing.T) {
 	defer cancel()
 	gh := newFakeGH(t, 11)
 	var done []string
-	_, err := ManageRollingPRs(ctx, RollingPROptions{VaultDir: vault, GhRunner: gh}, RollingPRInput{
+	_, err := ManageRollingPRs(ctx, RollingPROptions{Synthesizer: testSynth{}, Now: fixedNow, VaultDir: vault, GhRunner: gh}, RollingPRInput{
 		Themes: []Theme{
 			distillTestTheme("auth", "", ids[0], ids[1]),
 			distillTestTheme("db", "", ids[2]),
@@ -489,7 +489,7 @@ func TestDistillRun_CancelledRunIDRunRecordsFinishedThemes(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	gh := &cancellingGH{fakeGH: newFakeGH(t, 11), cancel: cancel}
-	d := &Distill{vaultPath: vault, ghRunner: gh}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: gh}
 
 	runID := scopeRunID(t, d)
 	if _, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{RunID: runID}); err != nil {
@@ -524,7 +524,7 @@ func TestDistillRun_CancelledRunIDRunRecordsFinishedThemes(t *testing.T) {
 // summary — the run holds one grouping, never two.
 func TestDistillRun_GroupTwiceOverwritesGrouping(t *testing.T) {
 	vault, ids := distillRunFixture(t)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 	runID := scopeRunID(t, d)
 
 	var summaries [2]distillGroupSummary
@@ -557,7 +557,7 @@ func TestDistillRun_GroupTwiceOverwritesGrouping(t *testing.T) {
 // file unchanged.
 func TestDistillRun_DryRunByRunIDRecordsNothing(t *testing.T) {
 	vault, _ := distillRunFixture(t)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 	runID := scopeRunID(t, d)
 	if _, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{RunID: runID}); err != nil {
 		t.Fatalf("GroupLearners returned err %v", err)
@@ -595,7 +595,7 @@ func TestDistillRun_DryRunByRunIDRecordsNothing(t *testing.T) {
 // no completed themes and the refusal as its error.
 func TestDistillRun_RefusedRunIsRecorded(t *testing.T) {
 	vault, ids := distillRunFixture(t)
-	d := &Distill{vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
 	writeFixtureFile(t, vault, ".uf/dewey/learnings/"+ids[0]+".md", "edited in place\n")
 
 	res, _, err := d.RollingPR(context.Background(), nil, DistillRollingPRInput{

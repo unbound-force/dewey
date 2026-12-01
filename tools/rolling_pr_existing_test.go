@@ -41,7 +41,7 @@ func TestManageRollingPRs_CreateKeepsExistingArticle(t *testing.T) {
 
 	gh := newFakeGH(t, 21)
 	results, err := ManageRollingPRs(context.Background(),
-		RollingPROptions{VaultDir: vault, GhRunner: gh},
+		RollingPROptions{Synthesizer: testSynth{}, Now: fixedNow, VaultDir: vault, GhRunner: gh},
 		RollingPRInput{Themes: []Theme{distillTestTheme("auth", articlePath, alice)}, Texts: texts})
 	if err != nil {
 		t.Fatalf("ManageRollingPRs: %v", err)
@@ -51,7 +51,7 @@ func TestManageRollingPRs_CreateKeepsExistingArticle(t *testing.T) {
 	}
 	branch := AssignThemeBranches([]string{"auth"})["auth"]
 	got := remoteFile(t, vault, branch, articlePath)
-	for _, want := range []string{"Validated prose a human reviewed.", "# Auth", "## " + alice, "Alice's auth learning.", "tier: draft", "compiled_by: dewey compile"} {
+	for _, want := range []string{"Validated prose a human reviewed.", "# Auth", "[" + alice + "]", "Alice's auth learning.", "tier: draft", "compiled_by: dewey-distill-auto", "synthesis_model: test-model"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("article missing %q:\n%s", want, got)
 		}
@@ -81,82 +81,6 @@ func hasArgPair(args []string, flag, value string) bool {
 		}
 	}
 	return false
-}
-
-func TestRenderThemeArticle(t *testing.T) {
-	const old = "auth-20250101T000001-old"
-	const alice = "auth-20260101T000001-alice"
-	texts := map[string]string{
-		old:   rollingFixtureLearning("auth", "Old learning."),
-		alice: rollingFixtureLearning("auth", "Alice's auth learning."),
-	}
-
-	t.Run("no base renders a fresh draft", func(t *testing.T) {
-		got, _, err := RenderThemeArticle("", distillTestTheme("auth", "", alice), texts, DistillTierDraft)
-		want, _, _ := RenderDraftArticle(distillTestTheme("auth", "", alice), texts, DistillTierDraft)
-		if err != nil || got != want {
-			t.Fatalf("got %q, %v; want the draft render", got, err)
-		}
-	})
-
-	t.Run("already cited members leave the base unchanged", func(t *testing.T) {
-		got, _, err := RenderThemeArticle(existingAuthArticle, distillTestTheme("auth", "x", old), texts, DistillTierDraft)
-		if err != nil || got != existingAuthArticle {
-			t.Fatalf("got %q, %v; want the base unchanged", got, err)
-		}
-	})
-
-	t.Run("only new members are appended", func(t *testing.T) {
-		got, _, err := RenderThemeArticle(existingAuthArticle, distillTestTheme("auth", "x", old, alice), texts, DistillTierDraft)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(got, "## "+old) || !strings.Contains(got, "## "+alice) {
-			t.Errorf("want only %s appended:\n%s", alice, got)
-		}
-		again, _, _ := RenderThemeArticle(got, distillTestTheme("auth", "x", old, alice), texts, DistillTierDraft)
-		if again != got {
-			t.Errorf("re-render changed the article (not idempotent):\n%s", again)
-		}
-	})
-
-	t.Run("inline sources list", func(t *testing.T) {
-		base := "---\ntier: validated\nsources: [" + old + "]\n---\n\nBody.\n"
-		got, _, err := RenderThemeArticle(base, distillTestTheme("auth", "x", alice), texts, DistillTierDraft)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if srcs := parseArticleSources(got); !reflect.DeepEqual(srcs, []string{old, alice}) {
-			t.Errorf("sources = %v:\n%s", srcs, got)
-		}
-	})
-
-	t.Run("base without frontmatter keeps its text", func(t *testing.T) {
-		got, _, err := RenderThemeArticle("Loose notes.\n", distillTestTheme("auth", "x", alice), texts, DistillTierDraft)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.HasPrefix(got, "---\n") || !strings.Contains(got, "Loose notes.") || !strings.Contains(got, "## "+alice) {
-			t.Errorf("got:\n%s", got)
-		}
-	})
-
-	t.Run("validated tier refused", func(t *testing.T) {
-		if _, _, err := RenderThemeArticle(existingAuthArticle, distillTestTheme("auth", "x", alice), texts, "validated"); err == nil {
-			t.Error("want the tier guard to refuse validated")
-		}
-	})
-
-	t.Run("render that would drop a cited source is refused", func(t *testing.T) {
-		base := "---\ntier: draft\nsources:\n  - \"auth-1: Flowers: Jay\"\ntopic: auth\n---\n\nBody.\n"
-		got, _, err := RenderThemeArticle(base, distillTestTheme("auth", "x", alice), texts, DistillTierDraft)
-		if err == nil || !strings.Contains(err.Error(), "would drop cited source") {
-			t.Fatalf("want refusal for a render that drops a cited source, got err=%v", err)
-		}
-		if got != "" {
-			t.Errorf("refused render must return no content, got:\n%s", got)
-		}
-	})
 }
 
 func TestOwnerFromRemoteURL(t *testing.T) {
@@ -218,7 +142,7 @@ func TestCreatePRUsesOwnerQualifiedHead(t *testing.T) {
 	vault := initRollingPRFixture(t, texts)
 	rollingGit(t, vault, "remote", "set-url", "origin", "https://github.com/someowner/dewey.git")
 	gh := newFakeGH(t, 31)
-	env, err := newGitEnv(RollingPROptions{VaultDir: vault, GhRunner: gh})
+	env, err := newGitEnv(RollingPROptions{Synthesizer: testSynth{}, Now: fixedNow, VaultDir: vault, GhRunner: gh})
 	if err != nil {
 		t.Fatalf("newGitEnv: %v", err)
 	}

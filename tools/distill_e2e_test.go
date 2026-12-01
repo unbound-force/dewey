@@ -88,7 +88,7 @@ func TestSC007_UnattendedCycleYieldsValidatedViaGitVouch(t *testing.T) {
 	rollingGit(t, vaultDir, "push", "-q", "origin", "main")
 
 	ctx := context.Background()
-	d := &Distill{vaultPath: vaultDir, ghRunner: newFakeGH(t, 11)}
+	d := &Distill{synth: testSynth{}, vaultPath: vaultDir, ghRunner: newFakeGH(t, 11)}
 
 	// --- Stage: scope computed from git alone (no question, no-op
 	// guard armed by the empty-scope path this test never takes). ---
@@ -265,7 +265,7 @@ func TestBacklogBootstrap_PreviewThenRealRun(t *testing.T) {
 	rollingGit(t, vaultDir, "push", "-q", "origin", "main")
 
 	ctx := context.Background()
-	d := &Distill{vaultPath: vaultDir, ghRunner: newFakeGH(t, 31)}
+	d := &Distill{synth: testSynth{}, vaultPath: vaultDir, ghRunner: newFakeGH(t, 31)}
 
 	// --- The --backlog-from bound: scope narrows to the backlog
 	// window (learnings created on or before 2026-10-25 UTC), the

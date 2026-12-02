@@ -11,7 +11,7 @@ permissions: {}
 
 jobs:
   automerge:
-    uses: jflowers/ship/.github/workflows/deps-automerge.yml@3b0ce8bf47183be402df9eaec16644c213eee5f7 # v0.12.0
+    uses: jflowers/ship/.github/workflows/deps-automerge.yml@89679f740f9a24b84eeb70d28ccefec616313f01 # v0.13.0
     permissions:
       contents: write
       pull-requests: write

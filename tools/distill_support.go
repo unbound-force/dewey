@@ -142,51 +142,72 @@ var sentenceAbbreviations = map[string]bool{
 	"e.g.": true, "i.e.": true, "vs.": true, "etc.": true, "cf.": true, "no.": true, "approx.": true,
 }
 
+// sentenceSplitter accumulates one block's sentences and the citations
+// attached to them.
+type sentenceSplitter struct {
+	units []supportUnit
+	buf   strings.Builder
+	ids   []string
+}
+
+// close ends the current sentence, keeping it when it has text or a
+// citation.
+func (s *sentenceSplitter) close() {
+	text := strings.Join(strings.Fields(s.buf.String()), " ")
+	if text != "" || len(s.ids) > 0 {
+		s.units = append(s.units, supportUnit{text: text, ids: s.ids})
+	}
+	s.buf.Reset()
+	s.ids = nil
+}
+
+// cite attaches a citation to the sentence it ends: the current one, or,
+// for "fact. [id]", the sentence just closed.
+func (s *sentenceSplitter) cite(ids []string) {
+	if strings.TrimSpace(s.buf.String()) == "" && len(s.units) > 0 && len(s.ids) == 0 {
+		last := &s.units[len(s.units)-1]
+		last.ids = appendUnique(last.ids, ids...)
+		return
+	}
+	s.ids = appendUnique(s.ids, ids...)
+}
+
 // splitBlockSentences splits one block into sentences, attaching each
 // citation to the sentence it ends.
 func splitBlockSentences(block string) []supportUnit {
-	var units []supportUnit
-	var buf strings.Builder
-	var ids []string
-	closeSentence := func() {
-		text := strings.Join(strings.Fields(buf.String()), " ")
-		if text != "" || len(ids) > 0 {
-			units = append(units, supportUnit{text: text, ids: ids})
-		}
-		buf.Reset()
-		ids = nil
-	}
+	var s sentenceSplitter
 	inCode := false
 	for i := 0; i < len(block); i++ {
 		c := block[i]
 		if c == '`' {
 			inCode = !inCode
-			buf.WriteByte(c)
-			continue
-		}
-		if !inCode && c == '[' {
-			if end := matchingBracket(block, i); end >= 0 {
-				cited := citedIdentities(block[i+1 : end])
-				if cited != nil {
-					if strings.TrimSpace(buf.String()) == "" && len(units) > 0 && len(ids) == 0 {
-						// "fact. [id]": the citation ends the sentence just closed.
-						last := &units[len(units)-1]
-						last.ids = appendUnique(last.ids, cited...)
-					} else {
-						ids = appendUnique(ids, cited...)
-					}
-					i = end
-					continue
-				}
+		} else if !inCode {
+			if end, ids := citationAt(block, i); ids != nil {
+				s.cite(ids)
+				i = end
+				continue
 			}
 		}
-		buf.WriteByte(c)
-		if !inCode && (c == '.' || c == '!' || c == '?') && sentenceEndsAt(block, i, buf.String()) {
-			closeSentence()
+		s.buf.WriteByte(c)
+		if !inCode && strings.IndexByte(".!?", c) >= 0 && sentenceEndsAt(block, i, s.buf.String()) {
+			s.close()
 		}
 	}
-	closeSentence()
-	return units
+	s.close()
+	return s.units
+}
+
+// citationAt returns the end of the citation bracket opening at block[i]
+// and the identities it cites, or nil when no citation opens there.
+func citationAt(block string, i int) (int, []string) {
+	if block[i] != '[' {
+		return i, nil
+	}
+	end := matchingBracket(block, i)
+	if end < 0 {
+		return i, nil
+	}
+	return end, citedIdentities(block[i+1 : end])
 }
 
 // citedIdentities returns the identities a bracket group cites, or nil
@@ -276,73 +297,120 @@ var (
 	supportNumberRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_.\-/#])(\d{1,3}(?:,\d{3})+|\d{2,})`)
 )
 
+// tokenSet collects a sentence's tokens, each label once.
+type tokenSet struct {
+	tokens []supportToken
+	seen   map[string]bool
+}
+
+// addAlt records a token matched when every pattern of any alternative
+// matches the source.
+func (ts *tokenSet) addAlt(label string, alternatives ...[]*regexp.Regexp) {
+	if ts.seen[label] {
+		return
+	}
+	ts.seen[label] = true
+	ts.tokens = append(ts.tokens, supportToken{label: label, alternatives: alternatives})
+}
+
+// add records a token matched by any one of patterns.
+func (ts *tokenSet) add(label string, patterns ...*regexp.Regexp) {
+	alts := make([][]*regexp.Regexp, 0, len(patterns))
+	for _, p := range patterns {
+		alts = append(alts, []*regexp.Regexp{p})
+	}
+	ts.addAlt(label, alts...)
+}
+
+// tokenExtractor records one kind of token from text and returns text
+// with those tokens removed, so later extractors do not see them again.
+type tokenExtractor func(ts *tokenSet, text string) string
+
 // supportTokens extracts a sentence's distinctive facts: issue and PR
 // references, backticked identifiers, ISO dates, requirement codes
 // (FR-012, RD-FR-026), commit SHAs, versions, and numbers of two or more
-// digits other than years. Prose words are not checked; a
-// paraphrase is fine, a borrowed number is not.
+// digits other than years. Prose words are not checked; a paraphrase is
+// fine, a borrowed number is not. Extraction order matters: each kind is
+// removed before the next looks, so "#860" is not also the number 860.
 func supportTokens(sentence string) []supportToken {
+	ts := &tokenSet{seen: make(map[string]bool)}
 	text := normalizeDigitSeparators(supportURLRe.ReplaceAllString(sentence, " "))
-	var tokens []supportToken
-	seen := make(map[string]bool)
-	addAlt := func(label string, alternatives ...[]*regexp.Regexp) {
-		if !seen[label] {
-			seen[label] = true
-			tokens = append(tokens, supportToken{label: label, alternatives: alternatives})
-		}
+	for _, extract := range []tokenExtractor{
+		extractIdentifiers, extractIssueRefs, extractDates, extractCodes, extractSHAs, extractVersions, extractNumbers,
+	} {
+		text = extract(ts, text)
 	}
-	add := func(label string, patterns ...*regexp.Regexp) {
-		alts := make([][]*regexp.Regexp, 0, len(patterns))
-		for _, p := range patterns {
-			alts = append(alts, []*regexp.Regexp{p})
+	return ts.tokens
+}
+
+// extractIdentifiers records backticked identifiers. A span with no
+// identifier in it ("`[74,78]`", "`1200`") stays in the text, so its
+// figures are checked as numbers.
+func extractIdentifiers(ts *tokenSet, text string) string {
+	return supportBacktickRe.ReplaceAllStringFunc(text, func(m string) string {
+		inner := m[1 : len(m)-1]
+		id := normalizeIdentifier(inner)
+		if id == "" {
+			return " " + inner + " "
 		}
-		addAlt(label, alts...)
-	}
-	for _, m := range supportBacktickRe.FindAllStringSubmatch(text, -1) {
-		if id := normalizeIdentifier(m[1]); id != "" {
-			addAlt("`"+id+"`", identifierAlternatives(id)...)
-		}
-	}
-	// An identifier span is consumed; a span with no identifier in it
-	// ("`[74,78]`", "`1200`") stays, so its figures are checked as numbers.
-	text = supportBacktickRe.ReplaceAllStringFunc(text, func(m string) string {
-		if normalizeIdentifier(m[1:len(m)-1]) != "" {
-			return " "
-		}
-		return " " + m[1:len(m)-1] + " "
+		ts.addAlt("`"+id+"`", identifierAlternatives(id)...)
+		return " "
 	})
+}
+
+func extractIssueRefs(ts *tokenSet, text string) string {
 	for _, m := range supportIssueRe.FindAllStringSubmatch(text, -1) {
-		add("#"+m[1], regexp.MustCompile(`(^|[^0-9])`+m[1]+`([^0-9]|$)`))
+		ts.add("#"+m[1], regexp.MustCompile(`(^|[^0-9])`+m[1]+`([^0-9]|$)`))
 	}
-	text = supportIssueRe.ReplaceAllString(text, " ")
+	return supportIssueRe.ReplaceAllString(text, " ")
+}
+
+// extractDates records ISO dates, which a source may also state through
+// a learning identity's timestamp (20261029T…).
+func extractDates(ts *tokenSet, text string) string {
 	for _, m := range supportDateRe.FindAllStringSubmatch(text, -1) {
-		add(m[0], regexp.MustCompile(regexp.QuoteMeta(m[0])), regexp.MustCompile(m[1]+m[2]+m[3]))
+		ts.add(m[0], regexp.MustCompile(regexp.QuoteMeta(m[0])), regexp.MustCompile(m[1]+m[2]+m[3]))
 	}
-	text = supportDateRe.ReplaceAllString(text, " ")
+	return supportDateRe.ReplaceAllString(text, " ")
+}
+
+func extractCodes(ts *tokenSet, text string) string {
 	for _, m := range supportCodeRe.FindAllString(text, -1) {
-		add(m, regexp.MustCompile(`(^|[^A-Za-z0-9-])`+regexp.QuoteMeta(m)+`([^0-9]|$)`))
+		ts.add(m, regexp.MustCompile(`(^|[^A-Za-z0-9-])`+regexp.QuoteMeta(m)+`([^0-9]|$)`))
 	}
-	text = supportCodeRe.ReplaceAllString(text, " ")
+	return supportCodeRe.ReplaceAllString(text, " ")
+}
+
+// extractSHAs records hex runs that mix letters and digits, so a plain
+// number or word is not read as a commit.
+func extractSHAs(ts *tokenSet, text string) string {
 	for _, m := range supportSHARe.FindAllString(text, -1) {
 		if strings.ContainsAny(m, "abcdef") && strings.ContainsAny(m, "0123456789") {
-			add(m, regexp.MustCompile(regexp.QuoteMeta(m)))
+			ts.add(m, regexp.MustCompile(regexp.QuoteMeta(m)))
 		}
 	}
-	text = supportSHARe.ReplaceAllString(text, " ")
+	return supportSHARe.ReplaceAllString(text, " ")
+}
+
+func extractVersions(ts *tokenSet, text string) string {
 	for _, m := range supportVersionRe.FindAllString(text, -1) {
 		v := strings.TrimPrefix(m, "v")
-		add(m, regexp.MustCompile(`(^|[^0-9.])v?`+regexp.QuoteMeta(v)+`([^0-9]|$)`))
+		ts.add(m, regexp.MustCompile(`(^|[^0-9.])v?`+regexp.QuoteMeta(v)+`([^0-9]|$)`))
 	}
-	text = supportVersionRe.ReplaceAllString(text, " ")
+	return supportVersionRe.ReplaceAllString(text, " ")
+}
+
+// extractNumbers records figures of two or more digits, skipping years:
+// dates are paraphrased too freely to pin.
+func extractNumbers(ts *tokenSet, text string) string {
 	for _, sub := range supportNumberRe.FindAllStringSubmatch(text, -1) {
-		m := sub[1]
-		n := strings.ReplaceAll(m, ",", "")
+		n := strings.ReplaceAll(sub[1], ",", "")
 		if len(n) == 4 && (strings.HasPrefix(n, "19") || strings.HasPrefix(n, "20")) {
-			continue // a year: dates are paraphrased too freely to pin
+			continue
 		}
-		add(m, regexp.MustCompile(`(^|[^0-9])`+n+`([^0-9]|$)`))
+		ts.add(sub[1], regexp.MustCompile(`(^|[^0-9])`+n+`([^0-9]|$)`))
 	}
-	return tokens
+	return text
 }
 
 // identifierAlternatives matches an identifier literally, or by its

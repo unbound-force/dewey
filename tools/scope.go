@@ -368,6 +368,12 @@ type ReviewQueueArticle struct {
 	Proposals []string `json:"proposals,omitempty"`
 	// SynthesisModel names the model that synthesized the article.
 	SynthesisModel string `json:"synthesis_model,omitempty"`
+	// Rewrite summarizes how much of the existing article the synthesis
+	// kept word for word (#344); empty for a new article.
+	Rewrite string `json:"rewrite,omitempty"`
+	// Repaired lists the verification problems a repair turn fixed
+	// (#343), so the reviewer can check those sentences.
+	Repaired []string `json:"repaired,omitempty"`
 }
 
 // --- Policy loading (FR-007; contracts/scope.md Policy Exclusions) ---

@@ -569,9 +569,11 @@ func TestComposeFrontmatter_UnsafeModelOmitted(t *testing.T) {
 // it rejected three models' change-management articles.
 func TestComposeThemeArticle_NumericBracketsAreNotCitations(t *testing.T) {
 	theme := distillTestTheme("auth", "", synthAlice)
+	texts := synthTexts()
+	texts[synthAlice] = rollingFixtureLearning("auth", "The count check expected 71-75 files and saw 76.")
 	got, err := composeThemeArticle(context.Background(),
 		testSynth{out: "The count check expected files in [71-75] but saw 76. [" + synthAlice + "]\n"},
-		"", theme, synthTexts(), 0, fixedNow())
+		"", theme, texts, 0, fixedNow())
 	if err != nil {
 		t.Fatalf("a numeric range was treated as a citation: %v", err)
 	}

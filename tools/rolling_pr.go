@@ -1359,8 +1359,19 @@ func (e *gitEnv) writeThemeFiles(ctx context.Context, theme Theme, input Rolling
 		Conflicts:      composed.Conflicts,
 		Proposals:      renderProposals(composed.Proposals),
 		SynthesisModel: composed.Model,
+		Rewrite:        rewriteSummary(composed),
+		Repaired:       composed.Repaired,
 	}
 	return written, article, nil
+}
+
+// rewriteSummary renders the rewrite size for the PR body (#344), or ""
+// for a new article or a theme that was not synthesized.
+func rewriteSummary(c composedArticle) string {
+	if c.BaseParagraphs == 0 || c.Content == "" {
+		return ""
+	}
+	return fmt.Sprintf("%d of %d existing paragraphs kept word for word; %d new or revised", c.KeptParagraphs, c.BaseParagraphs, c.NewParagraphs)
 }
 
 // renderProposals renders supersession proposals as
@@ -1922,6 +1933,10 @@ func RenderReviewQueueBody(articles []ReviewQueueArticle) string {
 		if a.SynthesisModel != "" {
 			fmt.Fprintf(&sb, "**Synthesized by**: `%s`\n", escapeMarkdown(a.SynthesisModel))
 		}
+		if a.Rewrite != "" {
+			fmt.Fprintf(&sb, "**Rewrite**: %s\n", escapeMarkdown(a.Rewrite))
+		}
+		writeRepaired(&sb, a)
 		writeConflicts(&sb, a)
 		writeNewlyCited(&sb, a)
 		writeBacktickedList(&sb, "Held for a later run", a.Held)
@@ -1958,6 +1973,19 @@ func writeConflicts(sb *strings.Builder, a ReviewQueueArticle) {
 	}
 	if len(a.Conflicts) > maxReviewQueueListItems {
 		fmt.Fprintf(sb, "> … %d more lines in the article's Open Conflicts section\n", len(a.Conflicts)-maxReviewQueueListItems)
+	}
+}
+
+// writeRepaired lists the verification problems a repair turn fixed
+// (#343): the first output failed on these sentences, so they deserve a
+// closer read.
+func writeRepaired(sb *strings.Builder, a ReviewQueueArticle) {
+	if len(a.Repaired) == 0 {
+		return
+	}
+	sb.WriteString("**Repaired after verification** (the first draft failed these checks; read the fixed sentences closely):\n")
+	for _, p := range a.Repaired {
+		fmt.Fprintf(sb, "- %s\n", escapeMarkdown(p))
 	}
 }
 

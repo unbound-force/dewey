@@ -23,7 +23,7 @@ jobs:
   # rollouts (chore/toolkit-* from jflowers, all under .opencode/), skip
   # it; everything else runs it. See jflowers/ship's README, pr-scope.yml.
   changes:
-    uses: jflowers/ship/.github/workflows/pr-scope.yml@3b0ce8bf47183be402df9eaec16644c213eee5f7 # v0.12.0
+    uses: jflowers/ship/.github/workflows/pr-scope.yml@89679f740f9a24b84eeb70d28ccefec616313f01 # v0.13.0
     permissions:
       contents: read
 

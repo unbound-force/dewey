@@ -1470,7 +1470,7 @@ func (e *gitEnv) commitTheme(ctx context.Context, theme Theme, written []string)
 		return false, nil
 	}
 	author := fmt.Sprintf("%s <%s>", e.name, e.email)
-	message := fmt.Sprintf("distill: draft %s (%d learnings)", theme.Name, len(theme.Members))
+	message := fmt.Sprintf("docs(distill): draft %s (%d learnings)", theme.Name, len(theme.Members))
 	if _, err := e.runGit(ctx, "commit", "--author", author, "-m", message); err != nil {
 		return false, err
 	}
@@ -1595,7 +1595,7 @@ func (e *gitEnv) createPR(ctx context.Context, theme Theme, branch string, artic
 	}
 	args := []string{
 		"pr", "create",
-		"--title", "dewey-distill: " + theme.Name,
+		"--title", distillPRTitle(theme.Name),
 		"--body-file", bodyPath,
 	}
 	for _, l := range labels {
@@ -2407,4 +2407,13 @@ func writeFileInVault(dir, rel, content string) error {
 		return fmt.Errorf("distill rolling pr: write %s: %w", path, err)
 	}
 	return nil
+}
+
+// distillPRTitle is a distill PR's title: a conventional-commit header,
+// because repositories that lint PR titles with commitlint (the
+// unbound-force repos do) fail a "dewey-distill: <theme>" title as having
+// no type, which blocks the PR's required checks. Only pr create sets
+// it, so a title a person edits stays.
+func distillPRTitle(theme string) string {
+	return "docs(distill): " + theme
 }

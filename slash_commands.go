@@ -795,7 +795,8 @@ lowercase → replace ` + "`" + `[^a-z0-9]` + "`" + ` with ` + "`" + `-` + "`" +
 The tool implements the contract's behavior server-side — the agent never runs these git or gh commands itself (they are not on its bash allowlist):
 
 - If open PR exists via ` + "`" + `gh pr list --label dewey-distill --state open` + "`" + ` → ` + "`" + `git fetch origin/<branch>` + "`" + `, rebase preserving human commits (fixup! or non-distiller author), compare working-tree vs ` + "`" + `origin/<branch>` + "`" + ` last-committed content; if human edited file also regenerated refuse overwrite, label ` + "`" + `needs-human-resolution` + "`" + `, list files in body, skip that file; else regenerate draft articles + hygiene, ` + "`" + `gh pr edit` + "`" + ` body, ` + "`" + `git push --force-with-lease` + "`" + `.
-- Else → create branch, write draft articles (` + "`" + `tier: draft` + "`" + ` + ` + "`" + `validity` + "`" + `/` + "`" + `superseded_by` + "`" + ` hygiene), ` + "`" + `gh pr create --label human-gate --body ReviewQueue` + "`" + `.
+- Else → create branch, write draft articles (` + "`" + `tier: draft` + "`" + ` + ` + "`" + `validity` + "`" + `/` + "`" + `superseded_by` + "`" + ` hygiene), ` + "`" + `gh pr create --label dewey-distill --body ReviewQueue` + "`" + `, plus ` + "`" + `human-gate` + "`" + ` unless ` + "`" + `distill.merge: auto` + "`" + `.
+- Citation audit (` + "`" + `distill.audit_sample` + "`" + ` per theme, default 4): a blind judge rates a sample of the run's new cited sentences SUPPORTED, PARTIAL, or UNSUPPORTED; the body lists the result, and an UNSUPPORTED verdict or a failed audit labels the PR ` + "`" + `hold` + "`" + ` (lifted by a later passing audit). In ` + "`" + `distill.merge: auto` + "`" + `, tooling merges a PR without ` + "`" + `hold` + "`" + `; merged articles stay ` + "`" + `tier: draft` + "`" + `.
 - Conflicts on rebase → leave markers, label ` + "`" + `needs-human-resolution` + "`" + `, body lists files.
 - Closed PR for same theme → fresh create, never reopen.
 - No new learnings for theme → leave open PR untouched, no empty push.
@@ -813,12 +814,12 @@ Review queue body per article (capped 65k, escaped Markdown for ` + "`" + `[ ] (
 **Confidence**: avg + per-decision distances
 ` + "`" + "`" + "`" + `
 
-The tool also writes durable artifact ` + "`" + `.uf/dewey/distill-runs/<ts>.json` + "`" + ` ` + "`" + `{schema: 2, run_at, run_id, status, scope_size, themes, themes_completed, prs_touched, no_op_reason?, error?}` + "`" + ` — before the first theme, then after each — and logs provenance. The ` + "`" + `schema` + "`" + ` field is the record's JSON schema version (2 today) so future field changes remain distinguishable across the append-only history.
+The tool also writes durable artifact ` + "`" + `.uf/dewey/distill-runs/<ts>.json` + "`" + ` ` + "`" + `{schema: 3, run_at, run_id, status, scope_size, themes, themes_completed, prs_touched, no_op_reason?, error?, merge?, audits?}` + "`" + ` — before the first theme, then after each — and logs provenance. The ` + "`" + `schema` + "`" + ` field is the record's JSON schema version (3 today) so future field changes remain distinguishable across the append-only history.
 
 ### 4. Report
 
 Log themes, PRs touched (branch, PR number, head SHA, human commits preserved),
-sanitizations dropped, lint findings, and no-op reasons. No promotion; human vouch
+sanitizations dropped, lint findings, citation audit results (held PRs first), and no-op reasons. No promotion; human vouch
 via merge of ` + "`" + `human-gate` + "`" + ` PR enables #203 trust derivation (` + "`" + `dewey doctor` + "`" + ` shows
 ` + "`" + `validated` + "`" + ` after re-index via blob equality).
 

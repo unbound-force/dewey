@@ -530,6 +530,8 @@ func (d *Distill) RollingPR(ctx context.Context, req *mcp.CallToolRequest, input
 		GhRunner:       d.ghRunner,
 		Synthesizer:    d.synth,
 		MaxNewPerTheme: cfg.MaxNewPerTheme,
+		Merge:          cfg.Merge,
+		AuditSample:    cfg.AuditSample,
 	}
 	prInput := RollingPRInput{
 		Themes: themes,
@@ -557,6 +559,7 @@ func (d *Distill) RollingPR(ctx context.Context, req *mcp.CallToolRequest, input
 	// branch) is also on record: status incomplete, no completed
 	// themes, and the refusal as its error.
 	rec := newDistillRunRecorder(d.vaultPath, input.RunID, themes, deferred)
+	rec.record.Merge = cfg.Merge
 	artifact, err := rec.start()
 	if err != nil {
 		return errorResult(fmt.Sprintf("rolling_pr: record run artifact: %v", err)), nil, nil
@@ -727,6 +730,12 @@ func (r *distillRunRecorder) themeDone(result RollingPRResult) {
 	if result.State == RollingPRCreated || result.State == RollingPRUpdated {
 		r.record.PRsTouched = append(r.record.PRsTouched, result.Branch)
 		sort.Strings(r.record.PRsTouched)
+	}
+	if result.Audit != nil {
+		if r.record.Audits == nil {
+			r.record.Audits = make(map[string]*CitationAudit)
+		}
+		r.record.Audits[result.Theme] = result.Audit
 	}
 	if err := RewriteDistillRunArtifact(r.path, r.record); err != nil && r.writeErr == nil {
 		r.writeErr = err

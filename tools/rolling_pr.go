@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -252,8 +253,9 @@ const NoOpReasonAllThemesDeferred = "every theme deferred below min_theme_size"
 // were written with, so the append-only history stays interpretable.
 // Version 2 added run_id, status, themes_completed, and error: a real
 // run's artifact is written before its first theme and rewritten after
-// each, so a cancelled run still records what it finished.
-const distillRunRecordSchema = 2
+// each, so a cancelled run still records what it finished. Version 3
+// added merge and audits (#357).
+const distillRunRecordSchema = 3
 
 // Run artifact status values (schema 2). No-op records carry none.
 const (
@@ -273,7 +275,7 @@ const (
 // — no PR, no comment — this artifact is the run's sole audit surface, so
 // every distill run writes exactly one.
 type DistillRunRecord struct {
-	// Schema is the record's JSON schema version (2 today) so future
+	// Schema is the record's JSON schema version (3 today) so future
 	// field changes remain distinguishable across the append-only
 	// history.
 	Schema int `json:"schema"`
@@ -303,6 +305,12 @@ type DistillRunRecord struct {
 	DeferredThemes []string `json:"deferred_themes,omitempty"`
 	// Error is the failure that stopped an incomplete run.
 	Error string `json:"error,omitempty"`
+	// Merge is the run's merge mode, distill.merge (#357): "human" or
+	// "auto"; empty on no-op records.
+	Merge string `json:"merge,omitempty"`
+	// Audits maps each theme the run wrote to its citation audit
+	// (#357): the loop's health metric across runs.
+	Audits map[string]*CitationAudit `json:"audits,omitempty"`
 }
 
 // WriteDistillRunArtifact writes record to the vault's distill-runs
@@ -545,6 +553,13 @@ type RollingPROptions struct {
 	// Now stamps compiled_at on synthesized articles; nil selects
 	// time.Now.
 	Now func() time.Time
+	// Merge is distill.merge: DistillMergeHuman (empty selects it) keeps
+	// every PR behind human-gate; DistillMergeAuto leaves it off, so
+	// tooling may merge a PR whose citation audit passed (#357).
+	Merge string
+	// AuditSample is how many new cited sentences per theme the citation
+	// audit judges; zero or less turns the audit off.
+	AuditSample int
 }
 
 // RollingPRResult reports one theme's rolling-PR outcome: the branch and
@@ -584,6 +599,9 @@ type RollingPRResult struct {
 	Held int `json:"held,omitempty"`
 	// Reason says why a theme was skipped (skipped state only).
 	Reason string `json:"reason,omitempty"`
+	// Audit is the theme's citation audit (#357); nil when the run wrote
+	// no new cited sentence or the audit is off.
+	Audit *CitationAudit `json:"audit,omitempty"`
 }
 
 // RollingPRInput carries one run's grouping output plus the texts and
@@ -634,6 +652,10 @@ type gitEnv struct {
 	synth  llm.Synthesizer
 	maxNew int
 	now    func() time.Time
+	// merge and auditSample are distill.merge and distill.audit_sample
+	// (#357).
+	merge       string
+	auditSample int
 }
 
 // runGit runs one git command, translating a non-zero exit into an error
@@ -777,6 +799,12 @@ func newGitEnv(opts RollingPROptions) (*gitEnv, error) {
 		synth:  opts.Synthesizer,
 		maxNew: opts.MaxNewPerTheme,
 		now:    opts.Now,
+
+		merge:       opts.Merge,
+		auditSample: opts.AuditSample,
+	}
+	if env.merge != DistillMergeAuto {
+		env.merge = DistillMergeHuman
 	}
 	if env.now == nil {
 		env.now = time.Now
@@ -934,12 +962,12 @@ func (e *gitEnv) publishCreatedBranch(ctx context.Context, theme Theme, branch s
 		// exists. Retry as update against it.
 		return e.retryAsUpdate(ctx, theme, branch, input)
 	}
-	return e.createdResult(ctx, theme, branch, number, len(article.Held))
+	return e.createdResult(ctx, theme, branch, number, article)
 }
 
 // createdResult assembles the created-state result: the pushed branch
 // tip, the PR number, the held-learning count, and the run's labels.
-func (e *gitEnv) createdResult(ctx context.Context, theme Theme, branch string, number int, held int) (RollingPRResult, error) {
+func (e *gitEnv) createdResult(ctx context.Context, theme Theme, branch string, number int, article ReviewQueueArticle) (RollingPRResult, error) {
 	head, err := e.runGit(ctx, "rev-parse", "HEAD")
 	if err != nil {
 		return RollingPRResult{}, err
@@ -950,11 +978,12 @@ func (e *gitEnv) createdResult(ctx context.Context, theme Theme, branch string, 
 		Branch:                branch,
 		PRNumber:              number,
 		State:                 RollingPRCreated,
-		Labels:                []string{LabelHumanGate, LabelDeweyDistill},
+		Labels:                e.createLabels(article.Audit),
 		HeadSHA:               strings.TrimSpace(head),
 		HumanCommitsPreserved: true,
-		Held:                  held,
+		Held:                  len(article.Held),
 		TierWritten:           DistillTierDraft,
+		Audit:                 article.Audit,
 	}, nil
 }
 
@@ -1009,7 +1038,7 @@ func (e *gitEnv) updateThemePR(ctx context.Context, theme Theme, branch string, 
 			Branch:                branch,
 			PRNumber:              pr.Number,
 			State:                 RollingPRUntouched,
-			Labels:                []string{LabelHumanGate, LabelDeweyDistill},
+			Labels:                []string{LabelDeweyDistill},
 			HeadSHA:               remoteSHA,
 			HumanCommitsPreserved: true,
 			TierWritten:           DistillTierDraft,
@@ -1052,10 +1081,11 @@ func (e *gitEnv) finalizeThemeUpdate(ctx context.Context, theme Theme, branch st
 		Theme:        theme.Name,
 		Branch:       branch,
 		PRNumber:     pr.Number,
-		Labels:       []string{LabelHumanGate, LabelDeweyDistill},
+		Labels:       []string{LabelDeweyDistill},
 		SkippedFiles: sortedBoolKeys(plan.skipped),
 		Held:         len(article.Held),
 		TierWritten:  DistillTierDraft,
+		Audit:        article.Audit,
 	}
 	committed, err := e.commitTheme(ctx, theme, written)
 	if err != nil {
@@ -1073,10 +1103,11 @@ func (e *gitEnv) finalizeThemeUpdate(ctx context.Context, theme Theme, branch st
 		result.HumanCommitsPreserved = true
 		result.HeadSHA = remoteSHA
 		if len(plan.skipped) > 0 {
-			result.Labels = append(result.Labels, LabelNeedsHumanResolution)
-			if err := e.editPRBody(ctx, pr.Number, article, true); err != nil {
+			labels, err := e.editPRBody(ctx, pr.Number, article, true)
+			if err != nil {
 				return RollingPRResult{}, err
 			}
+			result.Labels = labels
 		}
 		return result, nil
 	}
@@ -1101,13 +1132,11 @@ func (e *gitEnv) finalizeThemeUpdate(ctx context.Context, theme Theme, branch st
 	result.HeadSHA = strings.TrimSpace(head)
 	result.HumanCommitsPreserved = subjectsPreserved(humanBefore, humanAfter)
 
-	needsHuman := len(plan.skipped) > 0
-	if err := e.editPRBody(ctx, pr.Number, article, needsHuman); err != nil {
+	labels, err := e.editPRBody(ctx, pr.Number, article, len(plan.skipped) > 0)
+	if err != nil {
 		return RollingPRResult{}, err
 	}
-	if needsHuman {
-		result.Labels = append(result.Labels, LabelNeedsHumanResolution)
-	}
+	result.Labels = labels
 	scopeLogger.Info("distill rolling pr: updated", "theme", theme.Name, "branch", branch, "pr", pr.Number,
 		"human_commits_preserved", result.HumanCommitsPreserved)
 	return result, nil
@@ -1166,7 +1195,8 @@ func (e *gitEnv) conflictPath(ctx context.Context, theme Theme, branch string, p
 		ConflictFiles: conflictFiles,
 		SkippedFiles:  sortedBoolKeys(plan.skipped),
 	}
-	if err := e.editPRBody(ctx, pr.Number, article, true); err != nil {
+	labels, err := e.editPRBody(ctx, pr.Number, article, true)
+	if err != nil {
 		return RollingPRResult{}, err
 	}
 	return RollingPRResult{
@@ -1174,7 +1204,7 @@ func (e *gitEnv) conflictPath(ctx context.Context, theme Theme, branch string, p
 		Branch:                branch,
 		PRNumber:              pr.Number,
 		State:                 RollingPRConflict,
-		Labels:                []string{LabelHumanGate, LabelDeweyDistill, LabelNeedsHumanResolution},
+		Labels:                labels,
 		HeadSHA:               remoteSHA,
 		HumanCommitsPreserved: true,
 		ConflictFiles:         conflictFiles,
@@ -1361,6 +1391,10 @@ func (e *gitEnv) writeThemeFiles(ctx context.Context, theme Theme, input Rolling
 		SynthesisModel: composed.Model,
 		Rewrite:        rewriteSummary(composed),
 		Repaired:       composed.Repaired,
+	}
+	if composed.Content != "" {
+		article.Audit = auditCitations(ctx, e.synth, composed.baseBody, composed.body, e.auditSample,
+			theme.Name, e.learningText(composed.sources))
 	}
 	return written, article, nil
 }
@@ -1550,20 +1584,22 @@ func (e *gitEnv) runGh(ctx context.Context, operation string, args ...string) (s
 // createPR opens the theme's pull request with the review-queue body
 // and the human-gate + dewey-distill labels, returning the PR number.
 func (e *gitEnv) createPR(ctx context.Context, theme Theme, branch string, article ReviewQueueArticle) (int, error) {
-	bodyPath, err := writeBodyFile(RenderReviewQueueBody([]ReviewQueueArticle{article}))
+	bodyPath, err := writeBodyFile(RenderReviewQueueBodyFor([]ReviewQueueArticle{article}, e.merge))
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = os.Remove(bodyPath) }()
-	if err := e.ensureLabels(ctx, LabelHumanGate, LabelDeweyDistill); err != nil {
+	labels := e.createLabels(article.Audit)
+	if err := e.ensureLabels(ctx, labels...); err != nil {
 		return 0, err
 	}
 	args := []string{
 		"pr", "create",
 		"--title", "dewey-distill: " + theme.Name,
 		"--body-file", bodyPath,
-		"--label", LabelHumanGate,
-		"--label", LabelDeweyDistill,
+	}
+	for _, l := range labels {
+		args = append(args, "--label", l)
 	}
 	if e.baseBranch != "" && e.baseBranch != "HEAD" {
 		args = append(args, "--base", e.baseBranch)
@@ -1583,23 +1619,147 @@ func (e *gitEnv) createPR(ctx context.Context, theme Theme, branch string, artic
 	return parsePRNumber(stdout)
 }
 
-// editPRBody replaces the PR's body with the rendered review queue and,
-// when needsHuman is set, adds the needs-human-resolution label.
-func (e *gitEnv) editPRBody(ctx context.Context, number int, article ReviewQueueArticle, needsHuman bool) error {
-	bodyPath, err := writeBodyFile(RenderReviewQueueBody([]ReviewQueueArticle{article}))
+// editPRBody replaces the PR's body with the rendered review queue and
+// brings its labels in line with the run (#357): human-gate on or off by
+// merge mode, hold on when the citation audit holds and off when a
+// passing audit replaces the audit's own hold, and needs-human-resolution
+// added when needsHuman is set. It returns the PR's labels afterward.
+func (e *gitEnv) editPRBody(ctx context.Context, number int, article ReviewQueueArticle, needsHuman bool) ([]string, error) {
+	current, err := e.prLabelsAndBody(ctx, number)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	add, remove := e.labelChanges(current, article.Audit, needsHuman)
+	bodyPath, err := writeBodyFile(RenderReviewQueueBodyFor([]ReviewQueueArticle{article}, e.merge))
+	if err != nil {
+		return nil, err
 	}
 	defer func() { _ = os.Remove(bodyPath) }()
-	args := []string{"pr", "edit", strconv.Itoa(number), "--body-file", bodyPath}
-	if needsHuman {
-		if err := e.ensureLabels(ctx, LabelNeedsHumanResolution); err != nil {
-			return err
-		}
-		args = append(args, "--add-label", LabelNeedsHumanResolution)
+	if err := e.ensureLabels(ctx, add...); err != nil {
+		return nil, err
 	}
-	_, err = e.runGh(ctx, "pr edit", args...)
-	return err
+	args := []string{"pr", "edit", strconv.Itoa(number), "--body-file", bodyPath}
+	for _, l := range add {
+		args = append(args, "--add-label", l)
+	}
+	for _, l := range remove {
+		args = append(args, "--remove-label", l)
+	}
+	if _, err := e.runGh(ctx, "pr edit", args...); err != nil {
+		return nil, err
+	}
+	return applyLabelChanges(current.labels, add, remove), nil
+}
+
+// createLabels are a new PR's labels: dewey-distill, human-gate in human
+// merge mode, and hold when the citation audit holds (#357).
+func (e *gitEnv) createLabels(audit *CitationAudit) []string {
+	var labels []string
+	if e.merge != DistillMergeAuto {
+		labels = append(labels, LabelHumanGate)
+	}
+	labels = append(labels, LabelDeweyDistill)
+	if audit.Holds() {
+		labels = append(labels, LabelHold)
+	}
+	return labels
+}
+
+// prState is what the label sync reads from an open PR.
+type prState struct {
+	labels []string
+	body   string
+}
+
+// prLabelsAndBody reads the PR's labels and body.
+func (e *gitEnv) prLabelsAndBody(ctx context.Context, number int) (prState, error) {
+	out, err := e.runGh(ctx, "pr view", "pr", "view", strconv.Itoa(number), "--json", "labels,body")
+	if err != nil {
+		return prState{}, err
+	}
+	var v struct {
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &v); err != nil {
+		return prState{}, fmt.Errorf("distill rolling pr: parse gh pr view output: %w", err)
+	}
+	st := prState{body: v.Body}
+	for _, l := range v.Labels {
+		st.labels = append(st.labels, l.Name)
+	}
+	return st, nil
+}
+
+// labelChanges works out the labels to add and remove on an updated PR.
+// A hold a person placed stays: only a hold whose body carries the
+// audit's marker is the audit's to lift.
+func (e *gitEnv) labelChanges(st prState, audit *CitationAudit, needsHuman bool) (add, remove []string) {
+	has := func(l string) bool { return slices.Contains(st.labels, l) }
+	add, remove = e.gateChanges(has)
+	if !has(LabelDeweyDistill) {
+		add = append(add, LabelDeweyDistill)
+	}
+	if needsHuman && !has(LabelNeedsHumanResolution) {
+		add = append(add, LabelNeedsHumanResolution)
+	}
+	// In auto merge mode a PR that needs a person must not merge
+	// meanwhile; that hold carries no audit marker, so it is the
+	// person's to lift.
+	hold := audit.Holds() || needsHuman && e.merge == DistillMergeAuto
+	switch {
+	case hold && !has(LabelHold):
+		add = append(add, LabelHold)
+	case !hold && audit != nil && has(LabelHold) && strings.Contains(st.body, auditHoldMarker):
+		remove = append(remove, LabelHold)
+	}
+	return add, remove
+}
+
+// gateChanges puts human-gate on in human merge mode and takes it off in
+// auto mode.
+func (e *gitEnv) gateChanges(has func(string) bool) (add, remove []string) {
+	switch {
+	case e.merge == DistillMergeAuto && has(LabelHumanGate):
+		return nil, []string{LabelHumanGate}
+	case e.merge != DistillMergeAuto && !has(LabelHumanGate):
+		return []string{LabelHumanGate}, nil
+	}
+	return nil, nil
+}
+
+// applyLabelChanges returns labels with add appended and remove taken
+// out, sorted.
+func applyLabelChanges(labels, add, remove []string) []string {
+	out := make([]string, 0, len(labels)+len(add))
+	for _, l := range labels {
+		if !slices.Contains(remove, l) {
+			out = append(out, l)
+		}
+	}
+	out = append(out, add...)
+	sort.Strings(out)
+	return out
+}
+
+// learningText looks a learning's text up in the run's sources, then in
+// the vault's learnings directory, for the citation audit.
+func (e *gitEnv) learningText(sources map[string]string) func(string) (string, bool) {
+	return func(id string) (string, bool) {
+		if t, ok := sources[id]; ok {
+			return t, true
+		}
+		if id == "" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+			return "", false
+		}
+		data, err := os.ReadFile(filepath.Join(e.dir, deweyWorkspaceDir, "learnings", id+".md"))
+		if err != nil {
+			return "", false
+		}
+		return string(data), true
+	}
 }
 
 // distillLabelMeta describes the labels the run puts on its PRs, for
@@ -1613,6 +1773,8 @@ func distillLabelMeta(label string) ([2]string, bool) {
 		return [2]string{"5319e7", "Dewey distill: rolling draft compilation PR"}, true
 	case LabelNeedsHumanResolution:
 		return [2]string{"d93f0b", "Dewey distill: a rebase or regeneration needs a human"}, true
+	case LabelHold:
+		return [2]string{"fbca04", "Hold: tooling must not merge this PR"}, true
 	}
 	return [2]string{}, false
 }
@@ -1923,8 +2085,20 @@ const (
 // items with a pointer to the article file; the assembled body caps at
 // 65k characters without splitting a multi-byte rune.
 func RenderReviewQueueBody(articles []ReviewQueueArticle) string {
+	return RenderReviewQueueBodyFor(articles, DistillMergeHuman)
+}
+
+// RenderReviewQueueBodyFor renders the review-queue body for a merge
+// mode (#357): the human preamble asks a person to review and merge; the
+// auto preamble says tooling merges the PR once its citation audit
+// passes, and that a merge does not vouch for the article.
+func RenderReviewQueueBodyFor(articles []ReviewQueueArticle, merge string) string {
 	var sb strings.Builder
-	sb.WriteString("This pull request was opened by the unattended weekly dewey-distill run. It carries the `human-gate` label: review and merge it yourself — nothing merges automatically, and no page here reads `tier: validated` until this merge vouches it.\n\n")
+	if merge == DistillMergeAuto {
+		sb.WriteString("This pull request was opened by the unattended dewey-distill run in auto merge mode (`distill.merge: auto`). Tooling merges it once its citation audit passes; a `hold` label keeps it open. Articles stay `tier: draft` when merged: a machine merge does not vouch for them.\n\n")
+	} else {
+		sb.WriteString("This pull request was opened by the unattended weekly dewey-distill run. It carries the `human-gate` label: review and merge it yourself — nothing merges automatically, and no page here reads `tier: validated` until this merge vouches it.\n\n")
+	}
 	for _, a := range articles {
 		fmt.Fprintf(&sb, "## %s (`%s`)\n", escapeMarkdown(a.Title), escapeMarkdown(a.Path))
 		if a.WhatChanged != "" {
@@ -1936,6 +2110,7 @@ func RenderReviewQueueBody(articles []ReviewQueueArticle) string {
 		if a.Rewrite != "" {
 			fmt.Fprintf(&sb, "**Rewrite**: %s\n", escapeMarkdown(a.Rewrite))
 		}
+		writeAudit(&sb, a)
 		writeRepaired(&sb, a)
 		writeConflicts(&sb, a)
 		writeNewlyCited(&sb, a)
@@ -1973,6 +2148,31 @@ func writeConflicts(sb *strings.Builder, a ReviewQueueArticle) {
 	}
 	if len(a.Conflicts) > maxReviewQueueListItems {
 		fmt.Fprintf(sb, "> … %d more lines in the article's Open Conflicts section\n", len(a.Conflicts)-maxReviewQueueListItems)
+	}
+}
+
+// writeAudit renders the citation audit (#357): its counts, every
+// verdict other than supported, and, when it holds the PR, why, with the
+// marker that lets a later passing audit lift its own hold.
+func writeAudit(sb *strings.Builder, a ReviewQueueArticle) {
+	if a.Audit == nil {
+		return
+	}
+	model := ""
+	if a.Audit.Model != "" {
+		model = fmt.Sprintf(" (`%s`)", escapeMarkdown(a.Audit.Model))
+	}
+	fmt.Fprintf(sb, "**Citation audit**%s: %s\n", model, escapeMarkdown(a.Audit.Summary()))
+	for _, f := range a.Audit.Findings {
+		fmt.Fprintf(sb, "- %s: \"%s\" [%s]", f.Verdict, escapeMarkdown(f.Sentence), escapeMarkdown(strings.Join(f.IDs, ", ")))
+		if f.Why != "" {
+			fmt.Fprintf(sb, ": %s", escapeMarkdown(f.Why))
+		}
+		sb.WriteString("\n")
+	}
+	if a.Audit.Holds() {
+		sb.WriteString("**Held**: the audit found a sentence its citations do not support, or could not run, so this PR carries `hold`. A later run whose audit passes lifts it.\n")
+		sb.WriteString(auditHoldMarker + "\n")
 	}
 }
 

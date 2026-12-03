@@ -511,6 +511,13 @@ type fakeGH struct {
 	failLabelCreate map[string]string
 	runErr          error
 	orderedCalls    []string
+	// prLabels answers pr view's labels per PR (#357); a PR it does not
+	// list reads as a human-mode distill PR (human-gate, dewey-distill).
+	// pr view is kept out of calls, like label create. editRemoved
+	// records pr edit --remove-label.
+	prLabels    map[int][]string
+	viewBodies  map[int]string
+	editRemoved map[int][]string
 }
 
 func newFakeGH(t *testing.T, firstPR int) *fakeGH {
@@ -546,6 +553,9 @@ func (f *fakeGH) Run(_ context.Context, _ string, args []string) (string, string
 	}
 	if len(args) < 2 || args[0] != "pr" {
 		return "", "", 0, fmt.Errorf("fakeGH: unexpected gh args %v", args)
+	}
+	if args[1] == "view" {
+		return f.view(args)
 	}
 	f.calls = append(f.calls, args[1])
 	switch args[1] {
@@ -607,6 +617,11 @@ func (f *fakeGH) Run(_ context.Context, _ string, args []string) (string, string
 					return "", fmt.Sprintf("could not add label: %q not found", args[i+1]), 1, nil
 				}
 				addLabels = append(addLabels, args[i+1])
+			case "--remove-label":
+				if f.editRemoved == nil {
+					f.editRemoved = map[int][]string{}
+				}
+				f.editRemoved[number] = append(f.editRemoved[number], args[i+1])
 			}
 		}
 		f.editBodies[number] = body
@@ -615,6 +630,34 @@ func (f *fakeGH) Run(_ context.Context, _ string, args []string) (string, string
 	default:
 		return "", "", 0, fmt.Errorf("fakeGH: unexpected gh subcommand %v", args)
 	}
+}
+
+// view answers pr view <n> --json labels,body from prLabels and
+// viewBodies.
+func (f *fakeGH) view(args []string) (string, string, int, error) {
+	number := 0
+	if len(args) > 2 {
+		number, _ = strconv.Atoi(args[2])
+	}
+	labels, ok := f.prLabels[number]
+	if !ok {
+		labels = []string{LabelHumanGate, LabelDeweyDistill}
+	}
+	type label struct {
+		Name string `json:"name"`
+	}
+	v := struct {
+		Labels []label `json:"labels"`
+		Body   string  `json:"body"`
+	}{Body: f.viewBodies[number]}
+	for _, l := range labels {
+		v.Labels = append(v.Labels, label{l})
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return string(out) + "\n", "", 0, nil
 }
 
 // knownLabel reports whether the fake registry holds the label: created

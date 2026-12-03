@@ -374,6 +374,9 @@ type ReviewQueueArticle struct {
 	// Repaired lists the verification problems a repair turn fixed
 	// (#343), so the reviewer can check those sentences.
 	Repaired []string `json:"repaired,omitempty"`
+	// Audit is the citation audit of the sentences this run wrote
+	// (#357); nil when there was nothing to judge or the audit is off.
+	Audit *CitationAudit `json:"audit,omitempty"`
 }
 
 // --- Policy loading (FR-007; contracts/scope.md Policy Exclusions) ---

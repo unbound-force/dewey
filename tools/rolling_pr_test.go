@@ -782,6 +782,26 @@ func TestManageRollingPRs_TwoThemesDraftOnly(t *testing.T) {
 	if got, want := gh.calls, []string{"list", "create", "create"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("gh calls = %v, want %v", got, want)
 	}
+	// Titles and commit subjects are conventional-commit headers, so a
+	// repository that commitlints PR titles passes them.
+	var titles []string
+	for _, args := range gh.createArgs {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "--title" {
+				titles = append(titles, args[i+1])
+			}
+		}
+	}
+	if want := []string{"docs(distill): auth", "docs(distill): db"}; !reflect.DeepEqual(titles, want) {
+		t.Errorf("pr create titles = %v, want %v", titles, want)
+	}
+	subject, err := exec.Command("git", "-C", vault, "log", "-1", "--format=%s", "origin/"+branches["auth"]).Output()
+	if err != nil {
+		t.Fatalf("git log origin/%s: %v", branches["auth"], err)
+	}
+	if got, want := strings.TrimSpace(string(subject)), "docs(distill): draft auth (2 learnings)"; got != want {
+		t.Errorf("auth commit subject = %q, want %q", got, want)
+	}
 	if len(gh.createBodies) != 2 {
 		t.Fatalf("create bodies = %d, want 2", len(gh.createBodies))
 	}

@@ -167,7 +167,7 @@ func resolveDistillGroupingConfig(vaultDir, globalDir string) DistillGroupingCon
 		AuditSample:               defaultAuditSample,
 		AuditSampleSource:         groupingSourceDefault,
 	}
-	var thresholdSet, marginSet, minSizeSet, maxNewSet, mergeSet, auditSet bool
+	var set distillFieldSet
 	for _, dir := range []string{vaultDir, globalDir} {
 		path, file := readDistillConfigFile(dir)
 		if file == nil {
@@ -176,33 +176,51 @@ func resolveDistillGroupingConfig(vaultDir, globalDir string) DistillGroupingCon
 		// Each field takes the first file that sets it, valid or not:
 		// an invalid value falls back to the default rather than
 		// through to a lower-precedence file.
-		if v := file.Distill.SimilarityThreshold; v != nil && !thresholdSet {
-			thresholdSet = true
-			cfg.setThreshold(path, *v)
-		}
-		if v := file.Distill.TieMargin; v != nil && !marginSet {
-			marginSet = true
-			cfg.setTieMargin(path, *v)
-		}
-		if v := file.Distill.MinThemeSize; v != nil && !minSizeSet {
-			minSizeSet = true
-			cfg.setMinThemeSize(path, *v)
-		}
-		if v := file.Distill.MaxNewPerTheme; v != nil && !maxNewSet {
-			maxNewSet = true
-			cfg.setMaxNewPerTheme(path, *v)
-		}
-		if v := file.Distill.Merge; v != nil && !mergeSet {
-			mergeSet = true
-			cfg.setMerge(path, *v)
-		}
-		if v := file.Distill.AuditSample; v != nil && !auditSet {
-			auditSet = true
-			cfg.setAuditSample(path, *v)
-		}
+		cfg.applyFile(path, file, &set)
 	}
 	cfg.guardAutoMerge()
 	return cfg
+}
+
+// distillFieldSet records which distill fields have already taken a
+// value, so a lower-precedence config file cannot override them.
+type distillFieldSet struct {
+	threshold bool
+	margin    bool
+	minSize   bool
+	maxNew    bool
+	merge     bool
+	audit     bool
+}
+
+// applyFile applies each field file sets that no earlier file did,
+// keeping resolveDistillGroupingConfig below the CRAP threshold
+// (002-quality-ratchets).
+func (c *DistillGroupingConfig) applyFile(path string, file *distillConfigFile, set *distillFieldSet) {
+	if v := file.Distill.SimilarityThreshold; v != nil && !set.threshold {
+		set.threshold = true
+		c.setThreshold(path, *v)
+	}
+	if v := file.Distill.TieMargin; v != nil && !set.margin {
+		set.margin = true
+		c.setTieMargin(path, *v)
+	}
+	if v := file.Distill.MinThemeSize; v != nil && !set.minSize {
+		set.minSize = true
+		c.setMinThemeSize(path, *v)
+	}
+	if v := file.Distill.MaxNewPerTheme; v != nil && !set.maxNew {
+		set.maxNew = true
+		c.setMaxNewPerTheme(path, *v)
+	}
+	if v := file.Distill.Merge; v != nil && !set.merge {
+		set.merge = true
+		c.setMerge(path, *v)
+	}
+	if v := file.Distill.AuditSample; v != nil && !set.audit {
+		set.audit = true
+		c.setAuditSample(path, *v)
+	}
 }
 
 // setMerge takes a configured merge mode from path, or warns and keeps

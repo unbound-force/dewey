@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 // Tests for #357: the citation audit gates distill PRs that merge
@@ -163,7 +164,9 @@ func TestAuditCitations(t *testing.T) {
 }
 
 func TestBuildAuditPrompt_BoundsAndMissingLearnings(t *testing.T) {
-	long := strings.Repeat("é", maxAuditSourceChars)
+	// 12001 bytes: the cut at byte 6000 lands mid-é, so the backup
+	// branch has to run (a byte-aligned fixture never exercised it).
+	long := "x" + strings.Repeat("é", maxAuditSourceChars)
 	prompt := buildAuditPrompt([]supportUnit{{text: "A.", ids: []string{"long", "gone"}}}, func(id string) (string, bool) {
 		if id == "long" {
 			return long, true
@@ -176,8 +179,36 @@ func TestBuildAuditPrompt_BoundsAndMissingLearnings(t *testing.T) {
 	if strings.Contains(prompt, long) || !strings.Contains(prompt, " …") {
 		t.Error("a long learning was not cut")
 	}
-	if !strings.Contains(prompt, strings.Repeat("é", maxAuditSourceChars/2)) {
+	// The cut backs up exactly one byte: "x" plus 2999 é's (5999
+	// bytes). Present proves the text survived; the 3000-é run being
+	// absent below proves the cut is real.
+	want := "x" + strings.Repeat("é", maxAuditSourceChars/2-1)
+	if !strings.Contains(prompt, want) {
+		t.Error("the cut backed up past the whole text")
+	}
+	if strings.Contains(prompt, strings.Repeat("é", maxAuditSourceChars/2)) {
 		t.Error("the cut split a rune or dropped the text")
+	}
+}
+
+// TestTruncateUTF8 pins the rune-safety of the audit prompt's source
+// cut directly: an ASCII text cuts at exactly n bytes, and a cut that
+// would split a multi-byte rune backs up to the rune's start instead.
+func TestTruncateUTF8(t *testing.T) {
+	ascii := strings.Repeat("a", maxAuditSourceChars+7)
+	if got := truncateUTF8(ascii, maxAuditSourceChars); got != ascii[:maxAuditSourceChars] {
+		t.Errorf("ascii cut = %d bytes, want %d", len(got), maxAuditSourceChars)
+	}
+	// "x" shifts the cut into the middle of the 3000th é (byte 6000 is
+	// é's second byte), so the cut backs up one byte and the result
+	// stays valid UTF-8.
+	mixed := "x" + strings.Repeat("é", maxAuditSourceChars)
+	got := truncateUTF8(mixed, maxAuditSourceChars)
+	if want := "x" + strings.Repeat("é", maxAuditSourceChars/2-1); got != want {
+		t.Errorf("mid-rune cut = %d bytes, want the %d-byte backup", len(got), len(want))
+	}
+	if !utf8.ValidString(got) {
+		t.Error("the mid-rune cut produced invalid UTF-8")
 	}
 }
 
@@ -201,6 +232,8 @@ func TestResolveDistillGroupingConfig_MergeAndAudit(t *testing.T) {
 		{"unknown mode", "distill:\n  merge: yolo\n", DistillMergeHuman, defaultAuditSample, 1, "default"},
 		{"fractional sample", "distill:\n  audit_sample: 2.5\n", DistillMergeHuman, defaultAuditSample, 1, "default"},
 		{"sample past the cap", "distill:\n  audit_sample: 1001\n", DistillMergeHuman, defaultAuditSample, 1, "default"},
+		{"negative sample", "distill:\n  audit_sample: -1\n", DistillMergeHuman, defaultAuditSample, 1, "default"},
+		{"sample at the cap", "distill:\n  audit_sample: 1000\n", DistillMergeHuman, 1000, 0, "default"},
 	} {
 		dir := writeDistillConfig(t, filepath.Join(root, strings.ReplaceAll(tc.name, " ", "-")), tc.body)
 		cfg := resolveDistillGroupingConfig(dir, "")

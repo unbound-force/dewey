@@ -1030,20 +1030,20 @@ func (e *gitEnv) updateThemePR(ctx context.Context, theme Theme, branch string, 
 	if err != nil {
 		return RollingPRResult{}, err
 	}
-	if !plan.hasChanges && len(plan.skipped) == 0 {
-		// SC-004: no new learnings and no pending hygiene — the PR is
-		// left untouched: no checkout, no commit, no push, no body edit.
-		return RollingPRResult{
-			Theme:                 theme.Name,
-			Branch:                branch,
-			PRNumber:              pr.Number,
-			State:                 RollingPRUntouched,
-			Labels:                []string{LabelDeweyDistill},
-			HeadSHA:               remoteSHA,
-			HumanCommitsPreserved: true,
-			TierWritten:           DistillTierDraft,
-		}, nil
-	}
+		if !plan.hasChanges && len(plan.skipped) == 0 {
+			// SC-004: no new learnings and no pending hygiene — the PR is
+			// left untouched: no checkout, no commit, no push, no body edit.
+			return RollingPRResult{
+				Theme:                 theme.Name,
+				Branch:                branch,
+				PRNumber:              pr.Number,
+				State:                 RollingPRUntouched,
+				Labels:                e.gateLabels(),
+				HeadSHA:               remoteSHA,
+				HumanCommitsPreserved: true,
+				TierWritten:           DistillTierDraft,
+			}, nil
+		}
 
 	if _, err := e.runGit(ctx, "checkout", "-B", branch, tracking); err != nil {
 		return RollingPRResult{}, err
@@ -1651,14 +1651,24 @@ func (e *gitEnv) editPRBody(ctx context.Context, number int, article ReviewQueue
 	return applyLabelChanges(current.labels, add, remove), nil
 }
 
-// createLabels are a new PR's labels: dewey-distill, human-gate in human
-// merge mode, and hold when the citation audit holds (#357).
-func (e *gitEnv) createLabels(audit *CitationAudit) []string {
+// gateLabels are a PR's mode-canonical labels: dewey-distill always,
+// human-gate only in human merge mode (#357). createLabels and the
+// untouched result share them; the untouched path reports them without
+// a gh call, so a PR created before a human→auto switch may still
+// carry a human-gate the list omits — the next update's label sync
+// removes it.
+func (e *gitEnv) gateLabels() []string {
 	var labels []string
 	if e.merge != DistillMergeAuto {
 		labels = append(labels, LabelHumanGate)
 	}
-	labels = append(labels, LabelDeweyDistill)
+	return append(labels, LabelDeweyDistill)
+}
+
+// createLabels are a new PR's labels: the mode-canonical set plus hold
+// when the citation audit holds (#357).
+func (e *gitEnv) createLabels(audit *CitationAudit) []string {
+	labels := e.gateLabels()
 	if audit.Holds() {
 		labels = append(labels, LabelHold)
 	}
@@ -1692,6 +1702,11 @@ func (e *gitEnv) prLabelsAndBody(ctx context.Context, number int) (prState, erro
 	}
 	return st, nil
 }
+
+// auditHoldMarker marks a PR body whose hold label the audit added, so
+// a later passing audit removes only a hold it placed, never a
+// person's (#357).
+const auditHoldMarker = "<!-- dewey-distill: audit-hold -->"
 
 // labelChanges works out the labels to add and remove on an updated PR.
 // A hold a person placed stays: only a hold whose body carries the

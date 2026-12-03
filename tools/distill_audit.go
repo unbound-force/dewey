@@ -23,19 +23,16 @@ import (
 
 // Audit verdicts, as the judge returns them.
 const (
-	AuditSupported   = "SUPPORTED"
-	AuditPartial     = "PARTIAL"
+	// AuditSupported marks an item whose claims its learnings state or
+	// directly imply.
+	AuditSupported = "SUPPORTED"
+	// AuditPartial marks an item whose core claim holds while a detail
+	// is missing, overstated, or slightly wrong.
+	AuditPartial = "PARTIAL"
+	// AuditUnsupported marks an item whose claim its learnings do not
+	// state, or contradict — the verdict that holds a PR.
 	AuditUnsupported = "UNSUPPORTED"
 )
-
-// LabelHold keeps tooling from merging a PR (gh-hud's hold_label). A
-// distill PR whose citation audit fails carries it until a later run's
-// audit passes.
-const LabelHold = "hold"
-
-// auditHoldMarker marks a PR body whose hold label the audit added, so a
-// later passing audit removes only a hold it placed, never a person's.
-const auditHoldMarker = "<!-- dewey-distill: audit-hold -->"
 
 // maxAuditSourceChars bounds each learning's text in the judge prompt.
 const maxAuditSourceChars = 6000

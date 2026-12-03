@@ -129,6 +129,76 @@ func TestDistillRun_RoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(record.ThemesCompleted, record.Themes) {
 		t.Errorf("artifact themes_completed = %v, want every theme %v", record.ThemesCompleted, record.Themes)
 	}
+	// Schema 3 (#357): the artifact also records the run's merge mode
+	// and one citation-audit entry per theme. The fixture configures
+	// no distill section, so the mode is the human default; the audit
+	// ran per theme (testSynth's echo fails verdict parsing, which
+	// still leaves a recorded error entry rather than no entry).
+	if record.Schema != distillRunRecordSchema {
+		t.Errorf("artifact schema = %d, want %d", record.Schema, distillRunRecordSchema)
+	}
+	if record.Merge != DistillMergeHuman {
+		t.Errorf("artifact merge = %q, want %q (the fixture sets no distill config)", record.Merge, DistillMergeHuman)
+	}
+	if len(record.Audits) != len(payload.Results) {
+		t.Errorf("artifact audits = %d entries, want one per theme (%d)", len(record.Audits), len(payload.Results))
+	}
+}
+
+// TestDistillRun_RollingPRArtifactRecordsMergeAndAudits pins the
+// schema-3 fields (#357) on the handler path that writes them: the run
+// artifact records the merge mode the vault's config.yaml selected,
+// and each written theme's citation audit lands on the record under
+// its theme name — including a judge reply that fails verdict parsing,
+// which must be carried as the audit's error, not dropped.
+func TestDistillRun_RollingPRArtifactRecordsMergeAndAudits(t *testing.T) {
+	vault, _ := distillRunFixture(t)
+	// The handler reads the vault's .uf/dewey/config.yaml; commit it
+	// so scope's recorded HEAD and rolling_pr's clean-tree gate hold.
+	writeFixtureFile(t, vault, ".uf/dewey/config.yaml", "distill:\n  merge: auto\n  audit_sample: 4\n")
+	rollingGit(t, vault, "add", ".uf/dewey/config.yaml")
+	rollingGit(t, vault, "commit", "-q", "-m", "distill config")
+
+	judge := &auditJudge{reply: `[{"item":1,"verdict":"UNSUPPORTED","why":"no"}]`}
+	d := &Distill{synth: judge, vaultPath: vault, ghRunner: newFakeGH(t, 11)}
+
+	runID := scopeRunID(t, d)
+	if _, _, err := d.GroupLearners(context.Background(), nil, DistillGroupInput{RunID: runID}); err != nil {
+		t.Fatalf("GroupLearners returned err %v", err)
+	}
+	res, _, err := d.RollingPR(context.Background(), nil, DistillRollingPRInput{RunID: runID})
+	if err != nil {
+		t.Fatalf("RollingPR returned err %v", err)
+	}
+	var payload distillRollingPRResult
+	decodeToolJSON(t, "rolling_pr", res, &payload)
+	if len(payload.Results) == 0 {
+		t.Fatal("rolling_pr produced no results")
+	}
+	record := readRunRecord(t, payload.Artifact)
+	if record.Schema != distillRunRecordSchema {
+		t.Errorf("artifact schema = %d, want %d", record.Schema, distillRunRecordSchema)
+	}
+	if record.Merge != DistillMergeAuto {
+		t.Errorf("artifact merge = %q, want %q (config.yaml sets auto)", record.Merge, DistillMergeAuto)
+	}
+	if len(judge.audits) != len(payload.Results) {
+		t.Errorf("judge saw %d audit prompts, want one per theme (%d)", len(judge.audits), len(payload.Results))
+	}
+	for _, r := range payload.Results {
+		if r.Audit == nil {
+			t.Errorf("theme %s: result carries no audit", r.Theme)
+			continue
+		}
+		got, ok := record.Audits[r.Theme]
+		if !ok || got == nil {
+			t.Errorf("theme %s: artifact records no audit", r.Theme)
+			continue
+		}
+		if got.Unsupported != r.Audit.Unsupported || got.Error != r.Audit.Error || got.Sampled != r.Audit.Sampled {
+			t.Errorf("theme %s: artifact audit = %+v, want the result's %+v", r.Theme, got, r.Audit)
+		}
+	}
 }
 
 // TestDistillRun_StaleHeadRefused: a commit after scope moves HEAD, so

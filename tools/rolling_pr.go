@@ -1030,20 +1030,20 @@ func (e *gitEnv) updateThemePR(ctx context.Context, theme Theme, branch string, 
 	if err != nil {
 		return RollingPRResult{}, err
 	}
-		if !plan.hasChanges && len(plan.skipped) == 0 {
-			// SC-004: no new learnings and no pending hygiene — the PR is
-			// left untouched: no checkout, no commit, no push, no body edit.
-			return RollingPRResult{
-				Theme:                 theme.Name,
-				Branch:                branch,
-				PRNumber:              pr.Number,
-				State:                 RollingPRUntouched,
-				Labels:                e.gateLabels(),
-				HeadSHA:               remoteSHA,
-				HumanCommitsPreserved: true,
-				TierWritten:           DistillTierDraft,
-			}, nil
-		}
+	if !plan.hasChanges && len(plan.skipped) == 0 {
+		// SC-004: no new learnings and no pending hygiene — the PR is
+		// left untouched: no checkout, no commit, no push, no body edit.
+		return RollingPRResult{
+			Theme:                 theme.Name,
+			Branch:                branch,
+			PRNumber:              pr.Number,
+			State:                 RollingPRUntouched,
+			Labels:                e.gateLabels(),
+			HeadSHA:               remoteSHA,
+			HumanCommitsPreserved: true,
+			TierWritten:           DistillTierDraft,
+		}, nil
+	}
 
 	if _, err := e.runGit(ctx, "checkout", "-B", branch, tracking); err != nil {
 		return RollingPRResult{}, err

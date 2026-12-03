@@ -171,6 +171,11 @@ type composedArticle struct {
 	// the synthesized body kept word for word, and how many of its
 	// paragraphs are new or revised.
 	BaseParagraphs, KeptParagraphs, NewParagraphs int
+	// baseBody, body, and sources carry what the citation audit reads
+	// (#357): the article's body before and after, and the texts of the
+	// learnings it may cite.
+	baseBody, body string
+	sources        map[string]string
 }
 
 // composeThemeArticle synthesizes the theme's article from base (the
@@ -256,6 +261,7 @@ func composeThemeArticle(ctx context.Context, synth llm.Synthesizer, base string
 	out.Model = synth.ModelID()
 	out.Proposals = proposals
 	out.Conflicts = sectionLines(body, "Open Conflicts")
+	out.baseBody, out.body, out.sources = baseBody, body, sources
 	front = composeFrontmatter(front, theme.Name, out.Model, out.Sources, now)
 
 	var sb strings.Builder

@@ -36,6 +36,17 @@ const (
 	maxMinThemeSize = 10000
 	// maxMaxNewPerTheme bounds max_new_per_theme the same way.
 	maxMaxNewPerTheme = 10000
+	// DistillMergeHuman leaves every distill PR to a person: it carries
+	// the human-gate label, which tooling never approves or merges.
+	DistillMergeHuman = "human"
+	// DistillMergeAuto lets tooling merge distill PRs (#357): no
+	// human-gate label; a PR whose citation audit fails carries hold.
+	DistillMergeAuto = "auto"
+	// defaultAuditSample is how many new cited sentences per theme the
+	// citation audit judges (#357).
+	defaultAuditSample = 4
+	// maxAuditSample bounds audit_sample like the other counts.
+	maxAuditSample = 1000
 )
 
 // distillConfigFile is the subset of config.yaml the distill grouping
@@ -51,6 +62,11 @@ type distillConfigFile struct {
 		MinThemeSize *float64 `yaml:"min_theme_size"`
 		// MaxNewPerTheme is read as a number for the same reason.
 		MaxNewPerTheme *float64 `yaml:"max_new_per_theme"`
+		// Merge is "human" or "auto" (#357).
+		Merge *string `yaml:"merge"`
+		// AuditSample is read as a number for the same reason as
+		// MinThemeSize.
+		AuditSample *float64 `yaml:"audit_sample"`
 	} `yaml:"distill"`
 }
 
@@ -88,6 +104,19 @@ type DistillGroupingConfig struct {
 	// MaxNewPerThemeSource names where MaxNewPerTheme came from: a
 	// config.yaml path, or "default".
 	MaxNewPerThemeSource string `json:"max_new_per_theme_source"`
+	// Merge is DistillMergeHuman (the default: a person merges every
+	// distill PR) or DistillMergeAuto (tooling merges a PR whose
+	// citation audit passed) (#357).
+	Merge string `json:"merge"`
+	// MergeSource names where Merge came from: a config.yaml path, or
+	// "default".
+	MergeSource string `json:"merge_source"`
+	// AuditSample is how many new cited sentences per theme the citation
+	// audit judges; 0 turns the audit off, which auto merge refuses.
+	AuditSample int `json:"audit_sample"`
+	// AuditSampleSource names where AuditSample came from: a config.yaml
+	// path, or "default".
+	AuditSampleSource string `json:"audit_sample_source"`
 	// Warnings lists invalid configured values that fell back to the
 	// default, one human-readable line each.
 	Warnings []string `json:"warnings,omitempty"`
@@ -133,8 +162,12 @@ func resolveDistillGroupingConfig(vaultDir, globalDir string) DistillGroupingCon
 		MinThemeSizeSource:        groupingSourceDefault,
 		MaxNewPerTheme:            defaultMaxNewPerTheme,
 		MaxNewPerThemeSource:      groupingSourceDefault,
+		Merge:                     DistillMergeHuman,
+		MergeSource:               groupingSourceDefault,
+		AuditSample:               defaultAuditSample,
+		AuditSampleSource:         groupingSourceDefault,
 	}
-	var thresholdSet, marginSet, minSizeSet, maxNewSet bool
+	var thresholdSet, marginSet, minSizeSet, maxNewSet, mergeSet, auditSet bool
 	for _, dir := range []string{vaultDir, globalDir} {
 		path, file := readDistillConfigFile(dir)
 		if file == nil {
@@ -159,8 +192,56 @@ func resolveDistillGroupingConfig(vaultDir, globalDir string) DistillGroupingCon
 			maxNewSet = true
 			cfg.setMaxNewPerTheme(path, *v)
 		}
+		if v := file.Distill.Merge; v != nil && !mergeSet {
+			mergeSet = true
+			cfg.setMerge(path, *v)
+		}
+		if v := file.Distill.AuditSample; v != nil && !auditSet {
+			auditSet = true
+			cfg.setAuditSample(path, *v)
+		}
 	}
+	cfg.guardAutoMerge()
 	return cfg
+}
+
+// setMerge takes a configured merge mode from path, or warns and keeps
+// the default (human) when it is neither "human" nor "auto".
+func (c *DistillGroupingConfig) setMerge(path, v string) {
+	switch v {
+	case DistillMergeHuman, DistillMergeAuto:
+		c.Merge, c.MergeSource = v, path
+		return
+	}
+	c.Warnings = append(c.Warnings, fmt.Sprintf(
+		"%s: distill.merge %q is neither %q nor %q; using default %q",
+		path, v, DistillMergeHuman, DistillMergeAuto, DistillMergeHuman))
+}
+
+// setAuditSample takes a configured audit_sample from path, or warns and
+// keeps the default when it is not a whole number from 0 to
+// maxAuditSample.
+func (c *DistillGroupingConfig) setAuditSample(path string, v float64) {
+	if v >= 0 && v <= maxAuditSample && v == math.Trunc(v) {
+		c.AuditSample, c.AuditSampleSource = int(v), path
+		return
+	}
+	c.Warnings = append(c.Warnings, fmt.Sprintf(
+		"%s: distill.audit_sample %v is not a whole number from 0 to %d; using default %v",
+		path, v, maxAuditSample, defaultAuditSample))
+}
+
+// guardAutoMerge keeps auto merge behind its gate: with the audit turned
+// off (audit_sample 0) nothing would ever hold a PR, so the mode falls
+// back to human with a warning (#357).
+func (c *DistillGroupingConfig) guardAutoMerge() {
+	if c.Merge != DistillMergeAuto || c.AuditSample > 0 {
+		return
+	}
+	c.Warnings = append(c.Warnings, fmt.Sprintf(
+		"%s: distill.merge %q needs the citation audit, but distill.audit_sample is 0; using %q",
+		c.MergeSource, DistillMergeAuto, DistillMergeHuman))
+	c.Merge, c.MergeSource = DistillMergeHuman, groupingSourceDefault
 }
 
 // setThreshold takes a configured similarity_threshold from path, or

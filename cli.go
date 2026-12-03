@@ -3206,6 +3206,8 @@ func printDistillGroupingChecks(c *doctorCounter, w io.Writer, dp func(string, .
 	c.printCheck(w, "INFO", "distill grouping", fmt.Sprintf("similarity_threshold=%v (%s), tie_margin=%v (%s), min_theme_size=%d (%s), max_new_per_theme=%d (%s)",
 		cfg.SimilarityThreshold, cfg.SimilarityThresholdSource, cfg.TieMargin, cfg.TieMarginSource,
 		cfg.MinThemeSize, cfg.MinThemeSizeSource, cfg.MaxNewPerTheme, cfg.MaxNewPerThemeSource))
+	c.printCheck(w, "INFO", "distill merge", fmt.Sprintf("merge=%s (%s), audit_sample=%d (%s)",
+		cfg.Merge, cfg.MergeSource, cfg.AuditSample, cfg.AuditSampleSource))
 	dp("     Note: calibrated per embedding model — recalibrate distill.similarity_threshold and distill.tie_margin when embedding.model changes\n")
 	for _, warning := range cfg.Warnings {
 		c.printCheck(w, "WARN", "distill config", warning)

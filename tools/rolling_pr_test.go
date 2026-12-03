@@ -518,6 +518,9 @@ type fakeGH struct {
 	prLabels    map[int][]string
 	viewBodies  map[int]string
 	editRemoved map[int][]string
+	// viewRaw overrides pr view's stdout for a PR with a raw string —
+	// used to script unparseable output for the label/body sync.
+	viewRaw map[int]string
 }
 
 func newFakeGH(t *testing.T, firstPR int) *fakeGH {
@@ -638,6 +641,9 @@ func (f *fakeGH) view(args []string) (string, string, int, error) {
 	number := 0
 	if len(args) > 2 {
 		number, _ = strconv.Atoi(args[2])
+	}
+	if raw, ok := f.viewRaw[number]; ok {
+		return raw, "", 0, nil
 	}
 	labels, ok := f.prLabels[number]
 	if !ok {
@@ -837,6 +843,9 @@ func TestManageRollingPRs_EmptyUpdateSHAStable(t *testing.T) {
 	if r.State != RollingPRUntouched {
 		t.Errorf("state = %q, want %q", r.State, RollingPRUntouched)
 	}
+	if !reflect.DeepEqual(r.Labels, []string{LabelHumanGate, LabelDeweyDistill}) {
+		t.Errorf("Labels = %v, want the human-mode pair (the untouched result reports mode-canonical labels)", r.Labels)
+	}
 	if r.PRNumber != 11 {
 		t.Errorf("PRNumber = %d, want 11", r.PRNumber)
 	}
@@ -848,6 +857,92 @@ func TestManageRollingPRs_EmptyUpdateSHAStable(t *testing.T) {
 	}
 	if after := remoteSHA(t, vault, branch); after != sha {
 		t.Errorf("remote tip moved %s → %s; an empty update must not push", sha, after)
+	}
+}
+
+// TestManageRollingPRs_UntouchedLabelsMatchMode pins the untouched
+// result's mode-canonical labels (#357): human-gate plus dewey-distill
+// in the default human mode, dewey-distill alone in auto mode. The
+// untouched path reports them without a gh call, so a PR created before
+// a human→auto switch may still carry a human-gate the list omits —
+// the next update's label sync removes it.
+func TestManageRollingPRs_UntouchedLabelsMatchMode(t *testing.T) {
+	const alice = "auth-20260101T000001-alice"
+	for _, tc := range []struct {
+		name  string
+		merge string
+		want  []string
+	}{
+		{"human mode", DistillMergeHuman, []string{LabelHumanGate, LabelDeweyDistill}},
+		{"auto mode", DistillMergeAuto, []string{LabelDeweyDistill}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			texts := map[string]string{alice: rollingFixtureLearning("auth", "Alice's auth learning.")}
+			vault := initRollingPRFixture(t, texts)
+			input := RollingPRInput{
+				Themes: []Theme{distillTestTheme("auth", "", alice)},
+				Texts:  texts,
+			}
+			if _, err := ManageRollingPRs(context.Background(),
+				RollingPROptions{Synthesizer: testSynth{}, Now: fixedNow, VaultDir: vault, GhRunner: newFakeGH(t, 11), Merge: tc.merge}, input); err != nil {
+				t.Fatalf("first run: %v", err)
+			}
+			branch := AssignThemeBranches([]string{"auth"})["auth"]
+
+			gh2 := newFakeGH(t, 20)
+			gh2.listResponses = [][]OpenDistillPR{{{Number: 11, HeadRefName: branch}}}
+			results, err := ManageRollingPRs(context.Background(),
+				RollingPROptions{Synthesizer: testSynth{}, Now: fixedNow, VaultDir: vault, GhRunner: gh2, Merge: tc.merge}, input)
+			if err != nil {
+				t.Fatalf("second run: %v", err)
+			}
+			if len(results) != 1 {
+				t.Fatalf("results = %d, want 1", len(results))
+			}
+			r := results[0]
+			if r.State != RollingPRUntouched {
+				t.Fatalf("state = %q, want %q", r.State, RollingPRUntouched)
+			}
+			if !reflect.DeepEqual(r.Labels, tc.want) {
+				t.Errorf("Labels = %v, want %v", r.Labels, tc.want)
+			}
+			if got, want := gh2.calls, []string{"list"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("gh calls = %v, want %v (untouched short-circuit)", got, want)
+			}
+		})
+	}
+}
+
+// TestManageRollingPRs_PRViewUnparseableRefuses covers the label/body
+// sync's parse failure: gh pr view returning unparseable output fails
+// the run loudly instead of silently skipping the PR's edit.
+func TestManageRollingPRs_PRViewUnparseableRefuses(t *testing.T) {
+	const alice = "auth-20260101T000001-alice"
+	const bob = "auth-20260101T000002-bob"
+	texts := map[string]string{alice: rollingFixtureLearning("auth", "Alice's auth learning.")}
+	vault := initRollingPRFixture(t, texts)
+	if _, err := ManageRollingPRs(context.Background(),
+		RollingPROptions{Synthesizer: testSynth{}, Now: fixedNow, VaultDir: vault, GhRunner: newFakeGH(t, 11)},
+		RollingPRInput{Themes: []Theme{distillTestTheme("auth", "", alice)}, Texts: texts}); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	branch := AssignThemeBranches([]string{"auth"})["auth"]
+
+	secondTexts := map[string]string{
+		alice: rollingFixtureLearning("auth", "Alice's auth learning."),
+		bob:   rollingFixtureLearning("auth", "Bob's follow-up."),
+	}
+	gh2 := newFakeGH(t, 20)
+	gh2.listResponses = [][]OpenDistillPR{{{Number: 11, HeadRefName: branch}}}
+	gh2.viewRaw = map[int]string{11: "not json at all"}
+	_, err := ManageRollingPRs(context.Background(),
+		RollingPROptions{Synthesizer: testSynth{}, Now: fixedNow, VaultDir: vault, GhRunner: gh2},
+		RollingPRInput{Themes: []Theme{distillTestTheme("auth", "", alice, bob)}, Texts: secondTexts})
+	if err == nil {
+		t.Fatal("ManageRollingPRs returned nil error; an unparseable pr view must fail the run")
+	}
+	if !strings.Contains(err.Error(), "parse gh pr view output") {
+		t.Errorf("error = %v, want it to name the pr view parse failure", err)
 	}
 }
 
@@ -1256,6 +1351,11 @@ func TestManageRollingPRs_AllDroppedSkipsTheme(t *testing.T) {
 	if r.State != RollingPRUntouched {
 		t.Errorf("state = %q, want %q (all-dropped skips the theme)", r.State, RollingPRUntouched)
 	}
+	// The skip path has no PR (PRNumber 0 below), so it reports no
+	// labels — Labels describes the PR the result names.
+	if len(r.Labels) != 0 {
+		t.Errorf("Labels = %v, want none (a skipped theme has no PR to label)", r.Labels)
+	}
 	if r.PRNumber != 0 {
 		t.Errorf("PRNumber = %d, want 0 (no PR for an empty theme)", r.PRNumber)
 	}
@@ -1301,6 +1401,9 @@ func TestManageRollingPRs_RacingCreateBecomesUpdate(t *testing.T) {
 	}
 	if r.State != RollingPRUntouched {
 		t.Errorf("state = %q, want %q (the retry found nothing left to change)", r.State, RollingPRUntouched)
+	}
+	if !reflect.DeepEqual(r.Labels, []string{LabelHumanGate, LabelDeweyDistill}) {
+		t.Errorf("Labels = %v, want the human-mode pair (the untouched result reports mode-canonical labels)", r.Labels)
 	}
 	for _, call := range gh.calls {
 		if call == "create" {

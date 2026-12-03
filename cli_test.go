@@ -8948,7 +8948,7 @@ func TestDoctorCmd_DistillGroupingCalibration(t *testing.T) {
 		t.Fatalf("mkdir .uf/dewey: %v", err)
 	}
 	cfgPath := filepath.Join(deweyDir, "config.yaml")
-	if err := os.WriteFile(cfgPath, []byte("distill:\n  similarity_threshold: 0.62\n  tie_margin: 0.5\n  min_theme_size: 3\n  max_new_per_theme: 7\n"), 0o644); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("distill:\n  similarity_threshold: 0.62\n  tie_margin: 0.5\n  min_theme_size: 3\n  max_new_per_theme: 7\n  merge: auto\n  audit_sample: 6\n"), 0o644); err != nil {
 		t.Fatalf("write config.yaml: %v", err)
 	}
 	// Isolate from developer's global config (~/.config/dewey/config.yaml).
@@ -8966,6 +8966,9 @@ func TestDoctorCmd_DistillGroupingCalibration(t *testing.T) {
 		"max_new_per_theme=7 (" + cfgPath + ")",
 		"recalibrate distill.similarity_threshold and distill.tie_margin when embedding.model changes",
 		"distill.tie_margin 0.5 is outside [0,0.5)",
+		"distill merge",
+		"merge=auto (" + cfgPath + ")",
+		"audit_sample=6 (" + cfgPath + ")",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("doctor output missing %q, got:\n%s", want, output)
@@ -8976,5 +8979,38 @@ func TestDoctorCmd_DistillGroupingCalibration(t *testing.T) {
 	synthIdx := strings.Index(output, "Synthesis Layer")
 	if embedIdx < 0 || distillIdx < embedIdx || (synthIdx >= 0 && distillIdx > synthIdx) {
 		t.Errorf("distill grouping should render inside the Embedding Layer section (embed=%d distill=%d synth=%d)", embedIdx, distillIdx, synthIdx)
+	}
+}
+
+// TestDoctorCmd_DistillMergeAuditGuard covers the merge check's guard
+// (#357): auto merge with the citation audit turned off warns that the
+// mode fell back to human, and the INFO line reports the fallback
+// rather than the refused auto mode.
+func TestDoctorCmd_DistillMergeAuditGuard(t *testing.T) {
+	tmpDir := t.TempDir()
+	deweyDir := filepath.Join(tmpDir, deweyWorkspaceDir)
+	if err := os.MkdirAll(deweyDir, 0o755); err != nil {
+		t.Fatalf("mkdir .uf/dewey: %v", err)
+	}
+	cfgPath := filepath.Join(deweyDir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("distill:\n  merge: auto\n  audit_sample: 0\n"), 0o644); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+	// Isolate from developer's global config (~/.config/dewey/config.yaml).
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	var buf bytes.Buffer
+	runDoctorChecks(&buf, tmpDir)
+	output := buf.String()
+
+	for _, want := range []string{
+		"distill merge",
+		"merge=human (default)",
+		"audit_sample=0 (" + cfgPath + ")",
+		`distill.merge "auto" needs the citation audit, but distill.audit_sample is 0; using "human"`,
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("doctor output missing %q, got:\n%s", want, output)
+		}
 	}
 }

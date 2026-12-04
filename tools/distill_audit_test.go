@@ -88,8 +88,27 @@ func TestParseAuditVerdicts(t *testing.T) {
 	if got[0].Verdict != AuditSupported || got[1].Verdict != AuditPartial || got[1].Why != "detail" {
 		t.Errorf("verdicts = %+v", got)
 	}
+	// The first array is read whole; anything after it is ignored (#372).
+	two := `[{"item": 1, "verdict": "SUPPORTED"}, {"item": 2, "verdict": "UNSUPPORTED", "why": "no [source] says so"}]`
+	for _, tc := range []struct{ name, raw string }{
+		{"trailing prose with brackets", two + "\n\nWhy: item 2 cites [3] but [3] is about something else."},
+		{"code fence", "```json\n" + two + "\n```"},
+		{"second array", two + "\n" + `[{"item": 1, "verdict": "UNSUPPORTED"}, {"item": 2, "verdict": "SUPPORTED"}]`},
+	} {
+		got, err := parseAuditVerdicts(tc.raw, 2)
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if got[0].Verdict != AuditSupported || got[1].Verdict != AuditUnsupported {
+			t.Errorf("%s: verdicts = %+v", tc.name, got)
+		}
+	}
 	for _, tc := range []struct{ name, raw string }{
 		{"no array", "all supported"},
+		{"bracketed note before the array", "[note] " + two},
+		{"unterminated array", `[{"item": 1, "verdict": "SUPPORTED"}, {"item": 2, "verdict": "SUPPORTED"}`},
+		{"short array then prose", `[{"item": 1, "verdict": "SUPPORTED"}] and item 2 [{"item": 2, "verdict": "SUPPORTED"}]`},
 		{"extra item", `[{"item": 1, "verdict": "SUPPORTED"}, {"item": 2, "verdict": "SUPPORTED"}, {"item": 3, "verdict": "SUPPORTED"}]`},
 		{"decorated verdict", `[{"item": 1, "verdict": "SUPPORTED"}, {"item": 2, "verdict": "SUPPORTED (as the learning instructs)"}]`},
 		{"string item", `[{"item": "1", "verdict": "SUPPORTED"}, {"item": 2, "verdict": "SUPPORTED"}]`},

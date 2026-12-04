@@ -243,12 +243,15 @@ type auditVerdict struct {
 // parseAuditVerdicts reads the judge's JSON array, which must hold one
 // known verdict for each of the n items.
 func parseAuditVerdicts(raw string, n int) ([]auditVerdict, error) {
-	start, end := strings.Index(raw, "["), strings.LastIndex(raw, "]")
-	if start < 0 || end < start {
+	start := strings.Index(raw, "[")
+	if start < 0 {
 		return nil, fmt.Errorf("the judge's reply has no JSON array")
 	}
+	// Decode only the first JSON value from the first "[": the verdicts
+	// come from that array alone, and text after it (commentary, a
+	// closing code fence, a second array) is ignored, not parsed.
 	var got []auditVerdict
-	if err := json.Unmarshal([]byte(raw[start:end+1]), &got); err != nil {
+	if err := json.NewDecoder(strings.NewReader(raw[start:])).Decode(&got); err != nil {
 		return nil, fmt.Errorf("the judge's reply is not a verdict array: %v", err)
 	}
 	if len(got) != n {

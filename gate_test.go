@@ -1742,9 +1742,15 @@ func TestGateDistillUnattended_RecordsNoOpArtifact(t *testing.T) {
 	if !errors.Is(err, errDistillUnattendedGateRefused) {
 		t.Fatalf("error = %v, want the refusal sentinel", err)
 	}
-	entries, readErr := os.ReadDir(filepath.Join(vault, ".uf", "dewey", "distill-runs"))
+	all, readErr := os.ReadDir(filepath.Join(vault, ".uf", "dewey", "distill-runs"))
 	if readErr != nil {
 		t.Fatalf("read distill-runs: %v", readErr)
+	}
+	var entries []os.DirEntry
+	for _, e := range all {
+		if e.Name() != ".gitignore" { // the directory ignores its own records
+			entries = append(entries, e)
+		}
 	}
 	if len(entries) != 1 {
 		t.Fatalf("artifact entries = %d, want 1", len(entries))

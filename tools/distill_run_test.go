@@ -543,6 +543,9 @@ func onlyArtifact(t *testing.T, vault string) DistillRunRecord {
 	}
 	var names []string
 	for _, e := range entries {
+		if e.Name() == ".gitignore" {
+			continue
+		}
 		names = append(names, e.Name())
 	}
 	if len(names) != 1 || !strings.HasSuffix(names[0], ".json") {

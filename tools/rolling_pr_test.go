@@ -1982,3 +1982,35 @@ func TestGhExecRunner_Run(t *testing.T) {
 		t.Errorf("fail: (%q, %q, %d, %v); want exit 3 with gh's stderr", stdout, stderr, code, err)
 	}
 }
+
+// TestWriteDistillRunArtifact_IgnoresItself: the run records are local
+// history nothing commits, so the directory ignores its own contents and
+// a vault checkout stays clean after a run.
+func TestWriteDistillRunArtifact_IgnoresItself(t *testing.T) {
+	vault := t.TempDir()
+	record := DistillRunRecord{RunAt: time.Date(2026, 12, 4, 17, 38, 58, 0, time.UTC), Themes: []string{}, PRsTouched: []string{}}
+	if _, err := WriteDistillRunArtifact(vault, record); err != nil {
+		t.Fatalf("WriteDistillRunArtifact: %v", err)
+	}
+	ignore := filepath.Join(vault, distillRunsDir, ".gitignore")
+	raw, err := os.ReadFile(ignore)
+	if err != nil {
+		t.Fatalf("read .gitignore: %v", err)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(raw)), "\n"); lines[len(lines)-1] != "*" {
+		t.Errorf(".gitignore = %q, want it to end with the ignore-everything rule", raw)
+	}
+
+	// A vault that chose otherwise keeps its own file.
+	custom := []byte("# tracked on purpose\n")
+	if err := os.WriteFile(ignore, custom, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	record.RunAt = record.RunAt.Add(time.Minute)
+	if _, err := WriteDistillRunArtifact(vault, record); err != nil {
+		t.Fatalf("second WriteDistillRunArtifact: %v", err)
+	}
+	if got, _ := os.ReadFile(ignore); string(got) != string(custom) {
+		t.Errorf(".gitignore = %q after a second run, want the vault's own %q kept", got, custom)
+	}
+}

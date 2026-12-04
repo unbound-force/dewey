@@ -36,9 +36,10 @@ import (
 // distillStateDir is the vault-relative directory holding one run state
 // file per scope call. It is a sibling of distillRunsDir, not inside it:
 // the run artifacts are append-only audit history, while run state is
-// scratch that only the current run's later stages read. The directory
-// carries its own ignore-everything .gitignore so state files never
-// show up as untracked changes or get committed by a broad `git add`.
+// scratch that only the current run's later stages read. Both directories
+// carry their own ignore-everything .gitignore (ensureIgnoreAll) so their
+// files never show up as untracked changes or get committed by a broad
+// `git add`.
 const distillStateDir = ".uf/dewey/distill-state"
 
 // distillRunStateSchema is the run state file's JSON schema version.
@@ -146,17 +147,26 @@ func saveDistillRunState(vaultDir string, state distillRunState) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("distill run: create state dir: %w", err)
 	}
-	ignore := filepath.Join(dir, ".gitignore")
-	if _, err := os.Stat(ignore); os.IsNotExist(err) {
-		if err := os.WriteFile(ignore, []byte("# Dewey distill run state: scratch, never committed.\n*\n"), 0o644); err != nil {
-			return fmt.Errorf("distill run: write state .gitignore: %w", err)
-		}
+	if err := ensureIgnoreAll(dir, "Dewey distill run state: scratch, never committed."); err != nil {
+		return fmt.Errorf("distill run: write state .gitignore: %w", err)
 	}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("distill run: marshal state: %w", err)
 	}
 	return writeFileAtomicWithPattern(path, append(data, '\n'), 0o644, distillTempPattern)
+}
+
+// ensureIgnoreAll writes an ignore-everything .gitignore into dir, headed
+// by a comment saying why, unless one is already there (a vault that
+// chose to track the directory edits or removes it, and Dewey leaves an
+// existing file alone).
+func ensureIgnoreAll(dir, why string) error {
+	ignore := filepath.Join(dir, ".gitignore")
+	if _, err := os.Lstat(ignore); !os.IsNotExist(err) {
+		return err
+	}
+	return os.WriteFile(ignore, []byte("# "+why+"\n*\n"), 0o644)
 }
 
 // refuseSymlinkedStateDir refuses a state directory that is a symlink:

@@ -227,7 +227,10 @@ func validateAssignedBranches(names []string, branches map[string]string) error 
 
 // distillRunsDir is the vault-relative directory holding one JSON run
 // artifact per distill run — the audit surface that exists even when no
-// PR does.
+// PR does. It is local history on the machine that runs distill: nothing
+// commits it, so the directory carries an ignore-everything .gitignore
+// and never leaves the checkout dirty (a dirty checkout stalls agents
+// that dispatch into it).
 const distillRunsDir = ".uf/dewey/distill-runs"
 
 // NoOpReasonEmptyScope is the FR-021 no-op reason for an empty in-scope
@@ -322,6 +325,9 @@ func WriteDistillRunArtifact(vaultDir string, record DistillRunRecord) (string, 
 	dir := filepath.Join(vaultDir, distillRunsDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("distill run artifact: create dir: %w", err)
+	}
+	if err := ensureIgnoreAll(dir, "Dewey distill run records: local audit history, never committed."); err != nil {
+		return "", fmt.Errorf("distill run artifact: write .gitignore: %w", err)
 	}
 	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {

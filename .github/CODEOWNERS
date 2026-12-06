@@ -8,11 +8,18 @@
 #
 # .uf/dewey/learnings/** is deliberately unowned: learnings are always draft
 # tier and reach main through daily chore(dewey) PRs that must keep
-# auto-merging. All other paths are likewise unowned, so regular code PRs
+# auto-merging. Regular code paths are likewise unowned, so regular code PRs
 # pick up no new review requirement.
+#
+# .github/ is the exception: workflows and Dependabot config are the repo's
+# CI attack surface, so changes there need a code owner, the same as in
+# unbound-force, replicator and eval-infra. The owner is the overlords team,
+# whose members (uf-divisor included) have write access, so bot approvals
+# still count here; Dependabot github-actions PRs keep merging as before.
 #
 # This file only takes effect once "Require review from Code Owners" is
 # enabled on the default-branch ruleset — an admin repo-settings edit, not
 # code, and not committed here.
 .uf/dewey/compiled/** @jflowers
 .uf/dewey/knowledge/** @jflowers
+.github/ @unbound-force/overlords

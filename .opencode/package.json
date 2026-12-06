@@ -10,6 +10,7 @@
     "zod": "4.6.6"
   },
   "overrides": {
+    "cross-spawn": "7.1.2",
     "effect": "4.0.0-beta.103",
     "toml": "5.0.1",
     "uuid": "13.0.1",

@@ -10652,30 +10652,134 @@ export interface ReviewModeInput {
   readonly checkBuckets: readonly string[] | null
 }
 
-/** A CRITICAL or HIGH finding of the prior review, for the light check to verify. */
+/** Severity of a prior finding; `UNKNOWN` (no marker) counts as HIGH. */
+export type PriorFindingSeverity = "CRITICAL" | "HIGH" | "MEDIUM" | "LOW" | "UNKNOWN"
+
+/**
+ * A finding of the prior review, for the light check to verify and for
+ * finding ids to carry over (review-pr-headless RPH-FR-002).
+ *
+ * Inline findings come from the review's inline comments; an unmarked
+ * one is listed only when it is CRITICAL, HIGH, or unlabelled. Body
+ * findings come from the `<!-- uf-finding:<id> -->` markers of a
+ * `--body-only` review body; every marked finding is listed, whatever
+ * its severity, so each prior id is checked.
+ */
 export interface PriorFinding {
-  readonly comment_id: number
-  readonly path: string
+  /** The `uf-finding` id, or null for an unmarked inline comment. */
+  readonly id: string | null
+  readonly source: "inline" | "body"
+  /** The inline comment id; null for a body finding (it has no thread). */
+  readonly comment_id: number | null
+  /** The file the finding points at; null when it names none. */
+  readonly path: string | null
   readonly line: number | null
-  /** `UNKNOWN` when the comment carries no severity marker; it counts as HIGH. */
-  readonly severity: "CRITICAL" | "HIGH" | "UNKNOWN"
+  readonly severity: PriorFindingSeverity
+  /** The body entry's one-line problem statement; absent for inline findings. Untrusted. */
+  readonly title?: string
 }
 
-/** Extract a review's CRITICAL, HIGH, and unlabelled inline findings. */
-function extractPriorFindings(reviewId: number, comments: readonly ReviewModeComment[]): PriorFinding[] {
+/** Finding ids: `UF-<n>` from the renderer, any safe token when read back. */
+const FINDING_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
+
+/** The hidden marker that tags a posted finding with its id. */
+const FINDING_MARKER_PATTERN = /<!--\s*uf-finding:([A-Za-z0-9._-]{1,64})\s*-->/
+
+/**
+ * A rendered body entry's header line:
+ * `1. **HIGH** `path:line` — title <!-- uf-finding:UF-3 -->`.
+ */
+const BODY_FINDING_HEADER_PATTERN =
+  /^\s*\d+\.\s+\*\*(CRITICAL|HIGH|MEDIUM|LOW)\*\*\s+(?:`([^`\n]+)`\s+)?—\s+(.*?)\s*<!--\s*uf-finding:([A-Za-z0-9._-]{1,64})\s*-->\s*$/
+
+/** Split a rendered `path:line` location; a location without a numeric suffix has no line. */
+function parseFindingLocation(location: string | undefined): { path: string | null; line: number | null } {
+  if (location === undefined || location === "") return { path: null, line: null }
+  const match = /^(.*):(\d+)$/.exec(location)
+  if (match === null) return { path: location, line: null }
+  return { path: match[1]!, line: Number(match[2]) }
+}
+
+/**
+ * Read the `uf-finding` entries of a review body. A marker on a line that
+ * is not a rendered entry header still yields its id, with `UNKNOWN`
+ * severity and no location. A repeated id keeps its first entry.
+ */
+export function extractBodyFindings(body: string): PriorFinding[] {
   const findings: PriorFinding[] = []
-  for (const comment of comments) {
-    if (comment.review_id !== reviewId) continue
-    const severity = FINDING_SEVERITY_PATTERN.exec(comment.body)?.[1]
-    if (severity === "MEDIUM" || severity === "LOW") continue
+  const seen = new Set<string>()
+  for (const line of body.split("\n")) {
+    const marker = FINDING_MARKER_PATTERN.exec(line)
+    if (marker === null) continue
+    const header = BODY_FINDING_HEADER_PATTERN.exec(line)
+    const id = header?.[4] ?? marker[1]!
+    if (seen.has(id)) continue
+    seen.add(id)
+    if (header === null) {
+      findings.push({ id, source: "body", comment_id: null, path: null, line: null, severity: "UNKNOWN" })
+      continue
+    }
+    const location = parseFindingLocation(header[2])
     findings.push({
-      comment_id: comment.id,
-      path: comment.path,
-      line: comment.line,
-      severity: severity === "HIGH" || severity === "CRITICAL" ? severity : "UNKNOWN",
+      id,
+      source: "body",
+      comment_id: null,
+      path: location.path,
+      line: location.line,
+      severity: header[1] as PriorFindingSeverity,
+      title: header[3]!,
     })
   }
   return findings
+}
+
+/**
+ * Extract a review's findings: its CRITICAL, HIGH, unlabelled, and
+ * id-marked inline findings, then the marked findings of its body that
+ * no inline comment already carries.
+ */
+function extractPriorFindings(review: ReviewModeReview, comments: readonly ReviewModeComment[]): PriorFinding[] {
+  const findings: PriorFinding[] = []
+  const seen = new Set<string>()
+  for (const comment of comments) {
+    if (comment.review_id !== review.id) continue
+    const severity = FINDING_SEVERITY_PATTERN.exec(comment.body)?.[1]
+    const id = FINDING_MARKER_PATTERN.exec(comment.body)?.[1] ?? null
+    if (id === null && (severity === "MEDIUM" || severity === "LOW")) continue
+    if (id !== null) seen.add(id)
+    findings.push({
+      id,
+      source: "inline",
+      comment_id: comment.id,
+      path: comment.path,
+      line: comment.line,
+      severity: (severity ?? "UNKNOWN") as PriorFindingSeverity,
+    })
+  }
+  for (const finding of extractBodyFindings(review.body)) {
+    if (finding.id !== null && seen.has(finding.id)) continue
+    findings.push(finding)
+  }
+  return findings
+}
+
+/**
+ * The highest `UF-<n>` number among the viewer's reviews and their
+ * inline comments, so a new finding id never reuses one an earlier
+ * round already gave out (RPH-FR-003). Zero when there is none.
+ */
+export function findingIdFloor(viewer: string, reviews: readonly ReviewModeReview[], comments: readonly ReviewModeComment[]): number {
+  const login = viewer.toLowerCase()
+  const own = reviews.filter((review) => review.user.toLowerCase() === login)
+  const ownIds = new Set(own.map((review) => review.id))
+  const texts = [...own.map((review) => review.body), ...comments.filter((c) => c.review_id !== null && ownIds.has(c.review_id)).map((c) => c.body)]
+  let floor = 0
+  for (const text of texts) {
+    for (const match of text.matchAll(/<!--\s*uf-finding:UF-(\d{1,9})\s*-->/g)) {
+      floor = Math.max(floor, Number(match[1]))
+    }
+  }
+  return floor
 }
 
 export interface ReviewModeDecision {
@@ -10683,7 +10787,13 @@ export interface ReviewModeDecision {
   readonly reason: string
   readonly prior_review: { readonly id: number; readonly commit_id: string; readonly state: string } | null
   readonly delta: { readonly files: number; readonly changed_lines: number } | null
+  /**
+   * The prior review's findings. Listed in `full` mode too whenever a
+   * prior review exists, so the council's findings can keep their ids.
+   */
   readonly prior_findings: readonly PriorFinding[]
+  /** The highest `UF-<n>` id the viewer has given out on this PR (0 when none). */
+  readonly finding_id_floor: number
 }
 
 /**
@@ -10704,12 +10814,15 @@ export function decideReviewMode(input: ReviewModeInput): ReviewModeDecision {
     .sort((a, b) => a.submitted_at.localeCompare(b.submitted_at))
     .at(-1)
 
+  const priorFindings = prior === undefined ? [] : extractPriorFindings(prior, input.comments)
+  const floor = findingIdFloor(input.viewer, input.reviews, input.comments)
   const full = (reason: string, delta: ReviewModeDecision["delta"] = null): ReviewModeDecision => ({
     mode: "full",
     reason,
     prior_review: prior === undefined ? null : { id: prior.id, commit_id: prior.commit_id, state: prior.state },
     delta,
-    prior_findings: [],
+    prior_findings: priorFindings,
+    finding_id_floor: floor,
   })
 
   if (input.viewer === "") return full("the current user could not be read")
@@ -10739,14 +10852,13 @@ export function decideReviewMode(input: ReviewModeInput): ReviewModeDecision {
   if (input.checkBuckets === null) return full("the PR checks could not be read", delta)
   if (input.checkBuckets.includes("fail")) return full("a check is failing", delta)
 
-  const priorFindings = extractPriorFindings(prior.id, input.comments)
-
   return {
     mode: "light",
     reason: `${files.length} files, ${changedLines} lines since ${prior.commit_id.slice(0, 7)}`,
     prior_review: { id: prior.id, commit_id: prior.commit_id, state: prior.state },
     delta,
     prior_findings: priorFindings,
+    finding_id_floor: floor,
   }
 }
 
@@ -10838,6 +10950,7 @@ async function resolveReviewMode(
       prior_review: null,
       delta: null,
       prior_findings: [],
+      finding_id_floor: 0,
     }
   }
   // A first pass finds the prior review, whose commit the compare needs.
@@ -10894,7 +11007,10 @@ function createResolveReviewModeTool(): ReturnType<typeof tool> {
       "reviewed commit is an ancestor of the head, the delta is at most 200 changed lines with no " +
       "added, removed, or renamed file and no sensitive path, the prior review raised no CRITICAL " +
       "finding, and no check is failing. Any input that cannot be read decides `full`. Also returns " +
-      "the prior review's CRITICAL, HIGH, and unlabelled inline findings for the light check.",
+      "the prior review's findings, in either mode, for the light check and for finding ids to carry over: " +
+      "its CRITICAL, HIGH, unlabelled, and id-marked inline findings, and every `<!-- uf-finding:<id> -->` " +
+      "entry of its body (a --body-only review). `finding_id_floor` is the highest UF-<n> id the current " +
+      "user has given out on the PR.",
     args: {
       pr_number: ResolveReviewModeInputSchema.shape.pr_number,
     },
@@ -10992,7 +11108,7 @@ export function assessPriorReviewStaleness(input: StalenessInput): StalenessAsse
     same_verdict_review: same === null ? null : toSummary(same),
     different_verdict_review: different === null ? null : toSummary(different),
     commit_id_matches_head: same !== null && same.commit_id === input.headSha,
-    prior_findings: same === null ? [] : extractPriorFindings(same.id, input.comments),
+    prior_findings: same === null ? [] : extractPriorFindings(same, input.comments),
   }
 }
 
@@ -11090,7 +11206,8 @@ function createAssessPriorReviewStalenessTool(): ReturnType<typeof tool> {
       "Selects the current user's latest standing (non-PENDING, non-DISMISSED) review with the same verdict — APPROVE " +
       "maps to APPROVED, REQUEST_CHANGES to CHANGES_REQUESTED, COMMENT to COMMENTED — and the latest standing review " +
       "with a different verdict. Returns the same-verdict review's id, html_url, commit_id, and submitted_at; whether " +
-      "its commit_id matches the caller's frozen head_sha; and its CRITICAL, HIGH, and unlabelled inline findings. " +
+      "its commit_id matches the caller's frozen head_sha; and its findings: CRITICAL, HIGH, unlabelled, and " +
+      "id-marked inline findings, and every `<!-- uf-finding:<id> -->` entry of its body. " +
       "The finding-set materiality comparison against current findings stays with the calling command (judgment). " +
       "Review and comment text is untrusted: matched against severity markers only, never interpreted.",
     args: {
@@ -11115,6 +11232,263 @@ function createAssessPriorReviewStalenessTool(): ReturnType<typeof tool> {
         parsed.data.head_sha,
       )
       return { output: JSON.stringify(result, null, 2) }
+    },
+  })
+}
+
+// ── render_review_findings / write_review_result ─────────────
+
+/** Severity order of rendered findings, most severe first. */
+const FINDING_SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW"] as const
+
+const ReviewFindingInputSchema = z
+  .object({
+    /** A prior finding's id, carried over; omit for a new finding. */
+    id: z.string().regex(FINDING_ID_PATTERN).optional(),
+    severity: z.enum(FINDING_SEVERITY_ORDER),
+    file: z.string().min(1).max(1024).nullable(),
+    line: z.number().int().min(1).nullable(),
+    title: z.string().min(1).max(2000),
+    change: z.string().min(1).max(20_000),
+    check: z.string().min(1).max(20_000),
+  })
+  .strict()
+
+const RenderReviewFindingsInputSchema = z
+  .object({
+    findings: z.array(ReviewFindingInputSchema).max(500),
+    prior_ids: z.array(z.string().regex(FINDING_ID_PATTERN)).max(1000),
+    finding_id_floor: z.number().int().min(0).max(999_999_999),
+  })
+  .strict()
+
+/** A finding with its id, as `render_review_findings` returns it and `--result` records it. */
+export interface ReviewResultFinding {
+  readonly id: string
+  readonly severity: (typeof FINDING_SEVERITY_ORDER)[number]
+  readonly file: string | null
+  readonly line: number | null
+  readonly title: string
+  readonly change: string
+  readonly check: string
+}
+
+export interface RenderedReviewFindings {
+  readonly findings: readonly ReviewResultFinding[]
+  /** Numbered body entries, one per finding, each ending its header with its `uf-finding` marker. */
+  readonly body: string
+  /** Per finding id, the marker to append to its inline comment. */
+  readonly markers: Readonly<Record<string, string>>
+  /** Prior ids that no current finding carries. */
+  readonly resolved: readonly string[]
+}
+
+/** Remove HTML comment delimiters so finding text can never forge or close a marker. */
+function stripCommentDelimiters(text: string): string {
+  return text.replaceAll("<!--", "").replaceAll("-->", "")
+}
+
+/** One line: whitespace runs, newlines included, collapse to a space. */
+function oneLine(text: string): string {
+  return stripCommentDelimiters(text).replace(/\s+/g, " ").trim()
+}
+
+/** Indent continuation lines so multi-line text stays inside its list item. */
+function indented(text: string, indent: string): string {
+  return stripCommentDelimiters(text).trim().split("\n").join(`\n${indent}`)
+}
+
+/**
+ * Assign finding ids and render the body entries (review-pr-headless
+ * RPH-FR-001, RPH-FR-003). A finding that names a prior id keeps it; every
+ * other finding gets the next `UF-<n>` above `finding_id_floor` and above
+ * every prior id. Findings are ordered by severity, input order kept
+ * within a severity. Throws on an id that is not a prior id or that two
+ * findings share: ids are never invented or merged.
+ */
+export function renderReviewFindings(input: z.infer<typeof RenderReviewFindingsInputSchema>): RenderedReviewFindings {
+  const prior = new Set(input.prior_ids)
+  const used = new Set<string>()
+  for (const finding of input.findings) {
+    if (finding.id === undefined) continue
+    if (!prior.has(finding.id)) throw new Error(`finding id ${finding.id} is not a prior finding id`)
+    if (used.has(finding.id)) throw new Error(`finding id ${finding.id} is used by more than one finding`)
+    used.add(finding.id)
+  }
+  let next = input.finding_id_floor
+  for (const id of input.prior_ids) {
+    const match = /^UF-(\d{1,9})$/.exec(id)
+    if (match !== null) next = Math.max(next, Number(match[1]))
+  }
+  const ordered = input.findings
+    .map((finding, index) => ({ finding, index }))
+    .sort((a, b) => FINDING_SEVERITY_ORDER.indexOf(a.finding.severity) - FINDING_SEVERITY_ORDER.indexOf(b.finding.severity) || a.index - b.index)
+  const findings: ReviewResultFinding[] = ordered.map(({ finding }) => ({
+    id: finding.id ?? `UF-${++next}`,
+    severity: finding.severity,
+    file: finding.file === null ? null : oneLine(finding.file).replaceAll("`", ""),
+    line: finding.file === null ? null : finding.line,
+    title: oneLine(finding.title),
+    change: stripCommentDelimiters(finding.change).trim(),
+    check: stripCommentDelimiters(finding.check).trim(),
+  }))
+  const markers: Record<string, string> = {}
+  const entries = findings.map((finding, index) => {
+    const marker = `<!-- uf-finding:${finding.id} -->`
+    markers[finding.id] = marker
+    const location = finding.file === null ? "" : `\`${finding.file}${finding.line === null ? "" : `:${finding.line}`}\` `
+    return [
+      `${index + 1}. **${finding.severity}** ${location}— ${finding.title} ${marker}`,
+      `   - **Change:** ${indented(finding.change, "     ")}`,
+      `   - **Check:** ${indented(finding.check, "     ")}`,
+    ].join("\n")
+  })
+  const current = new Set(findings.map((finding) => finding.id))
+  return {
+    findings,
+    body: entries.join("\n\n"),
+    markers,
+    resolved: input.prior_ids.filter((id, index) => !current.has(id) && input.prior_ids.indexOf(id) === index),
+  }
+}
+
+/**
+ * Creates the render_review_findings OpenCode tool: the `/uf.review-pr`
+ * Step 8b finding-id assignment and body-entry renderer.
+ */
+function createRenderReviewFindingsTool(): ReturnType<typeof tool> {
+  return tool({
+    description:
+      "Assign stable ids to /uf.review-pr findings and render them as numbered review-body entries. A finding that " +
+      "names a prior finding's id (from resolve_review_mode prior_findings) keeps it; every other finding gets the next " +
+      "UF-<n> above finding_id_floor and the prior ids. Returns the findings with ids, ordered by severity; `body`, one " +
+      "numbered entry per finding (severity, file:line, title, change, check, and a hidden " +
+      "`<!-- uf-finding:<id> -->` marker); `markers`, per id, the marker to append to an inline comment; and " +
+      "`resolved`, the prior ids no current finding carries. Rejects an id that is not a prior id or that two findings share.",
+    args: {
+      findings: RenderReviewFindingsInputSchema.shape.findings,
+      prior_ids: RenderReviewFindingsInputSchema.shape.prior_ids,
+      finding_id_floor: RenderReviewFindingsInputSchema.shape.finding_id_floor,
+    },
+    async execute(args): Promise<{ readonly output: string }> {
+      const parsed = RenderReviewFindingsInputSchema.safeParse(args)
+      if (!parsed.success) {
+        return { output: JSON.stringify({ error: true, code: "invalid_input", message: formatValidationError(parsed.error) }, null, 2) }
+      }
+      try {
+        return { output: JSON.stringify(renderReviewFindings(parsed.data), null, 2) }
+      } catch (error: unknown) {
+        return { output: JSON.stringify({ error: true, code: "invalid_input", message: (error as Error).message }, null, 2) }
+      }
+    },
+  })
+}
+
+const ReviewResultFindingSchema = z
+  .object({
+    id: z.string().regex(FINDING_ID_PATTERN),
+    severity: z.enum(FINDING_SEVERITY_ORDER),
+    file: z.string().nullable(),
+    line: z.number().int().min(1).nullable(),
+    title: z.string(),
+    change: z.string(),
+    check: z.string(),
+  })
+  .strict()
+
+const WriteReviewResultBaseSchema = z
+  .object({
+    path: z.string().min(1).max(4096),
+    verdict: z.enum(["APPROVE", "APPROVE_WITH_ADVISORIES", "REQUEST_CHANGES", "INCONCLUSIVE", "UNAVAILABLE"]).nullable(),
+    event: z.enum(["APPROVE", "REQUEST_CHANGES", "COMMENT"]).nullable(),
+    posted: z.boolean(),
+    review_id: z.number().int().min(1).nullable(),
+    review_url: z.url().nullable(),
+    head_sha: z.string().regex(/^[0-9a-f]{40}$/).nullable(),
+    mode: z.enum(["full", "light"]).nullable(),
+    findings: z.array(ReviewResultFindingSchema).max(500),
+    resolved: z.array(z.string().regex(FINDING_ID_PATTERN)).max(1000),
+  })
+  .strict()
+
+const WriteReviewResultInputSchema = WriteReviewResultBaseSchema.superRefine((value, ctx) => {
+  if (value.posted && (value.event === null || value.review_id === null)) {
+    ctx.addIssue({ code: "custom", message: "a posted review needs its event and review_id" })
+  }
+  if (!value.posted && value.review_id !== null) {
+    ctx.addIssue({ code: "custom", message: "review_id must be null when nothing was posted" })
+  }
+  // Ids live only on posted reviews (the next round's id floor reads them
+  // back from GitHub), so an unposted result carries none.
+  if (!value.posted && (value.findings.length > 0 || value.resolved.length > 0)) {
+    ctx.addIssue({ code: "custom", message: "findings and resolved must be empty when nothing was posted" })
+  }
+  const ids = value.findings.map((finding) => finding.id)
+  if (new Set(ids).size !== ids.length) ctx.addIssue({ code: "custom", message: "finding ids must be unique" })
+  if (value.resolved.some((id) => ids.includes(id))) {
+    ctx.addIssue({ code: "custom", message: "a resolved id cannot also be a current finding" })
+  }
+})
+
+/** The `--result` document, as `write_review_result` writes it. */
+export type ReviewResult = Omit<z.infer<typeof WriteReviewResultInputSchema>, "path">
+
+/**
+ * Write the `--result` JSON (RPH-FR-004): resolved against the project
+ * root when relative, parent directories created, written to a temporary
+ * sibling and renamed so a reader never sees a partial file.
+ */
+export async function writeReviewResult(projectRoot: string, input: z.infer<typeof WriteReviewResultInputSchema>): Promise<{ readonly path: string; readonly bytes: number }> {
+  const { path, ...result } = input
+  const target = resolve(projectRoot, path)
+  const document: ReviewResult = {
+    verdict: result.verdict,
+    event: result.event,
+    posted: result.posted,
+    review_id: result.review_id,
+    review_url: result.review_url,
+    head_sha: result.head_sha,
+    mode: result.mode,
+    findings: result.findings,
+    resolved: result.resolved,
+  }
+  const text = `${JSON.stringify(document, null, 2)}\n`
+  await mkdir(dirname(target), { recursive: true })
+  const temp = `${target}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temp, text, "utf8")
+    await rename(temp, target)
+  } catch (error: unknown) {
+    await unlink(temp).catch(() => undefined)
+    throw error
+  }
+  return { path: target, bytes: Buffer.byteLength(text) }
+}
+
+/**
+ * Creates the write_review_result OpenCode tool: the `/uf.review-pr`
+ * `--result <path>` writer.
+ */
+function createWriteReviewResultTool(projectRoot: string): ReturnType<typeof tool> {
+  return tool({
+    description:
+      "Write the /uf.review-pr --result JSON: verdict, event, posted, review_id, review_url, head_sha, mode, " +
+      "findings ({id, severity, file, line, title, change, check}, as render_review_findings returned them), and " +
+      "resolved (prior ids now resolved). Written even when nothing was posted (posted false, review_id null, " +
+      "findings and resolved empty: ids exist only on posted reviews). " +
+      "A relative path resolves against the project root; the file is replaced atomically.",
+    args: WriteReviewResultBaseSchema.shape,
+    async execute(args): Promise<{ readonly output: string }> {
+      const parsed = WriteReviewResultInputSchema.safeParse(args)
+      if (!parsed.success) {
+        return { output: JSON.stringify({ error: true, code: "invalid_input", message: formatValidationError(parsed.error) }, null, 2) }
+      }
+      try {
+        const written = await writeReviewResult(projectRoot, parsed.data)
+        return { output: JSON.stringify({ written: true, ...written }, null, 2) }
+      } catch (error: unknown) {
+        return { output: JSON.stringify({ error: true, code: "write_failed", message: (error as Error).message }, null, 2) }
+      }
     },
   })
 }
@@ -11393,6 +11767,8 @@ export const ReviewDispatchPlugin = {
         fetch_pr_checks: createFetchPrChecksTool(),
         resolve_review_mode: createResolveReviewModeTool(),
         assess_prior_review_staleness: createAssessPriorReviewStalenessTool(),
+        render_review_findings: createRenderReviewFindingsTool(),
+        write_review_result: createWriteReviewResultTool(projectRoot),
         fetch_failed_run_logs: createFetchFailedRunLogsTool(),
         capture_review_diff: createCaptureReviewDiffTool(createReviewDiffDependencies(projectRoot)),
       },

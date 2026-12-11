@@ -79,6 +79,19 @@ import {
 } from "../../lib/feedback-replies.js"
 import { createBunYamlParser, type YamlParser } from "../../lib/reviewer-manifest.js"
 import {
+  GRAPHQL_THREAD_ID_RE as REVIEW_GRAPHQL_RE,
+  fetchAuthenticatedLogin,
+  fetchPrHeadSha,
+  fetchPrReviews,
+  fetchUnresolvedThreadCount as fetchUnresolvedCount,
+  findBackstopCandidates,
+  headContainsCommit,
+  resolveReviewThread as resolveThreadDeterministic,
+  resolveAcceptedThreads as resolveAcceptedThreadsBatch,
+  type ReviewRecord,
+  type ReviewThreadsDeps as ReviewThreadsToolDeps,
+} from "../../lib/review-threads.js"
+import {
   BASE_REF_CANDIDATES,
   resolveBaseRefWithDivergence,
   type BaseRefResolution,
@@ -4114,6 +4127,189 @@ function feedbackReplyDeps(cwd: string): FeedbackReplyDeps {
     clearProgress: () =>
       deleteState(cwd, resolveKey(defaultGitExec, cwd), sanitizeSlug("uf.address-feedback")),
   }
+}
+
+// ---------------------------------------------------------------------------
+// review-thread-handoff tools (issue #1399, RTH-FR-001..004)
+// ---------------------------------------------------------------------------
+
+const ResolveAcceptedThreadsInputSchema = z.object({
+  repo: z.string().min(1).describe("owner/repo of the PR"),
+  pr_number: z.number().int().positive(),
+  prior_review_author: z.string().min(1).describe("author login of the prior council review"),
+  accepted_comment_ids: z.array(z.number().int().positive()).describe("comment IDs whose threads the re-review now marks resolved"),
+})
+
+const FetchUnresolvedCountInputSchema = z.object({
+  repo: z.string().min(1),
+  pr_number: z.number().int().positive(),
+})
+
+const ResolveOneThreadInputSchema = z.object({
+  thread_id: z.string().regex(REVIEW_GRAPHQL_RE, "must match ^PRRT_[A-Za-z0-9_-]+$"),
+})
+
+/** Factory for the resolve_accepted_review_threads tool (RTH-FR-001, RTH-FR-003, RTH-FR-004). */
+export function createResolveAcceptedReviewThreadsTool(deps: ReviewThreadsToolDeps): ReturnType<typeof tool> {
+  return tool({
+    description:
+      "Resolve council review threads the re-review now marks accepted (RTH-FR-001, RTH-FR-003, RTH-FR-004) in one intent-level call: derives the authenticated gh user itself (gh api user), fetches reviewThreads with author, skips RESOLVED threads, then verifies the authenticated user equals both thread owner and prior review author (ownership-bounded consent, RTH-FR-004: every thread the tool resolves is the authenticated operator's own, and the operator's re-review acceptance is the author's consent — a thread authored by anyone else fails the check, stays open, and routes to the /uf.address-feedback backstop's interactive confirmation gate), validates GraphQL IDs ^PRRT_[A-Za-z0-9_-]+$ before gh calls, treats 404/422 as no-op (already-resolved/deleted), surfaces other failures as warnings — never changes verdict — and returns the global unresolved-thread count as unresolved_threads (N, or null when that fetch fails). Same deterministic path for light-check and council re-review.",
+    args: ResolveAcceptedThreadsInputSchema.shape,
+    async execute(args) {
+      const parsed = ResolveAcceptedThreadsInputSchema.safeParse(args)
+      if (!parsed.success) return { output: feedbackInvalidInput(parsed.error) }
+      try {
+        const data = parsed.data
+        // DE-005: the tool derives the authenticated login itself so the
+        // commands make exactly one call for the whole step — no
+        // preceding `gh api user` and no follow-up count fetch.
+        const authenticatedUser = fetchAuthenticatedLogin(deps)
+        if (authenticatedUser === null) {
+          return {
+            output: JSON.stringify(
+              failure("authenticated-user lookup failed: cannot verify thread ownership — no thread resolved", {
+                retryable: true,
+                code: "AUTH_USER_LOOKUP_FAILED",
+              }),
+            ),
+          }
+        }
+        const result = resolveAcceptedThreadsBatch(
+          deps,
+          data.repo,
+          data.pr_number,
+          authenticatedUser,
+          data.prior_review_author,
+          data.accepted_comment_ids,
+        )
+        // One call completes the whole step: the global unresolved count
+        // (RTH-FR-003) rides on the same result.
+        const unresolvedThreads = fetchUnresolvedCount(deps, data.repo, data.pr_number)
+        return { output: JSON.stringify(success({ ...result, unresolved_threads: unresolvedThreads })) }
+      } catch (err: unknown) {
+        return { output: feedbackErrorOutput(err) }
+      }
+    },
+  })
+}
+
+/** Factory for the fetch_unresolved_thread_count tool (RTH-FR-003, global count). */
+export function createFetchUnresolvedThreadCountTool(deps: ReviewThreadsToolDeps): ReturnType<typeof tool> {
+  return tool({
+    description:
+      "Fetch global unresolved review-thread count from reviewThreads pagination (RTH-FR-003). Counts every thread with isResolved false across all pages from the same source the commands read. Returns count or unknown when the GraphQL fetch fails (fail-closed).",
+    args: FetchUnresolvedCountInputSchema.shape,
+    async execute(args) {
+      const parsed = FetchUnresolvedCountInputSchema.safeParse(args)
+      if (!parsed.success) return { output: feedbackInvalidInput(parsed.error) }
+      try {
+        const count = fetchUnresolvedCount(deps, parsed.data.repo, parsed.data.pr_number)
+        if (count === null) return { output: JSON.stringify(success({ count: "unknown" as const, warning: "thread count fetch failed" })) }
+        return { output: JSON.stringify(success({ count })) }
+      } catch (err: unknown) {
+        return { output: feedbackErrorOutput(err) }
+      }
+    },
+  })
+}
+
+/** Factory for the resolve_review_thread tool (single ID, validated). */
+export function createResolveReviewThreadTool(deps: ReviewThreadsToolDeps): ReturnType<typeof tool> {
+  return tool({
+    description:
+      "Resolve one review thread by GraphQL node ID (validated ^PRRT_[A-Za-z0-9_-]+$ before gh). Handles 404/422 as no-op and surfaces other failures as warnings. Used by review-thread-handoff backstop and tests.",
+    args: ResolveOneThreadInputSchema.shape,
+    async execute(args) {
+      const parsed = ResolveOneThreadInputSchema.safeParse(args)
+      if (!parsed.success) return { output: feedbackInvalidInput(parsed.error) }
+      try {
+        const result = resolveThreadDeterministic(deps, parsed.data.thread_id)
+        return { output: JSON.stringify(success(result)) }
+      } catch (err: unknown) {
+        return { output: feedbackErrorOutput(err) }
+      }
+    },
+  })
+}
+
+const BackstopThreadCandidateSchema = z.object({
+  comment_id: z.number().int().positive().describe("REST id of the thread's top-level review comment"),
+  thread_id: z.string().regex(REVIEW_GRAPHQL_RE, "must match ^PRRT_[A-Za-z0-9_-]+$").describe("GraphQL node ID of the review thread"),
+  reviewer_login: z.string().min(1).describe("thread author — the reviewer whose finding was rebutted"),
+  reply_created_at: z.string().min(1).describe("created_at of the author's posted reply"),
+})
+
+const FindBackstopCandidatesInputSchema = z.object({
+  repo: z.string().min(1).describe("owner/repo of the PR"),
+  pr_number: z.number().int().positive(),
+  thread_candidates: z.array(BackstopThreadCandidateSchema).describe("reject/ask items whose replies were posted"),
+})
+
+/** Factory for the find_backstop_candidates tool (RTH-FR-002, DE-005). */
+export function createFindBackstopCandidatesTool(deps: ReviewThreadsToolDeps): ReturnType<typeof tool> {
+  return tool({
+    description:
+      "Find Reject/Ask backstop candidates (RTH-FR-002): threads whose author reply was posted, followed by a later Approved review from the same reviewer. Fetches the PR head and every review across pages (state, author, submitted_at, commit_id, html_url), counts a review as APPROVED only when state == APPROVED and the PR head still contains the review's commit (compare endpoint — a review the head moved past was superseded), and returns the same-reviewer candidates (reviewAuthor == threadAuthor case-insensitive, submitted_at strictly after reply_created_at) carrying the real approval URL. Advisory only — the author decides; this tool never resolves anything.",
+    args: FindBackstopCandidatesInputSchema.shape,
+    async execute(args) {
+      const parsed = FindBackstopCandidatesInputSchema.safeParse(args)
+      if (!parsed.success) return { output: feedbackInvalidInput(parsed.error) }
+      try {
+        const data = parsed.data
+        const headSha = fetchPrHeadSha(deps, data.repo, data.pr_number)
+        if (headSha === null) {
+          return {
+            output: JSON.stringify(
+              failure("PR head lookup failed: cannot verify review reachability — no backstop candidate surfaced", {
+                retryable: true,
+                code: "PR_HEAD_LOOKUP_FAILED",
+              }),
+            ),
+          }
+        }
+        const reviews = fetchPrReviews(deps, data.repo, data.pr_number)
+        const warnings: string[] = []
+        // Descendant check per distinct APPROVED commit; an unverifiable
+        // commit fails closed (the review is treated as not approved).
+        const containsByCommit = new Map<string, boolean | null>()
+        const approved: ReviewRecord[] = []
+        for (const review of reviews) {
+          if (review.state !== "APPROVED") continue
+          let contains = containsByCommit.get(review.commitId)
+          if (contains === undefined) {
+            contains = headContainsCommit(deps, data.repo, headSha, review.commitId)
+            containsByCommit.set(review.commitId, contains)
+          }
+          if (contains === null) {
+            warnings.push(`could not verify PR head contains review commit ${review.commitId} — treating the review by ${review.authorLogin} as not approved`)
+            continue
+          }
+          if (contains) approved.push(review)
+        }
+        // The tool contract admits only reject/ask items (both route
+        // through the same backstop rule, RTH-FR-002), so every entry
+        // carries the decision marker the lib filter keys on.
+        const threads = data.thread_candidates.map((candidate) => ({
+          commentId: candidate.comment_id,
+          threadId: candidate.thread_id,
+          reviewAuthor: candidate.reviewer_login,
+          replyCreatedAt: candidate.reply_created_at,
+          decision: "reject",
+        }))
+        const threadAuthorByCommentId = new Map<number, string>(
+          data.thread_candidates.map((candidate) => [candidate.comment_id, candidate.reviewer_login]),
+        )
+        const candidates = findBackstopCandidates(threads, approved, threadAuthorByCommentId)
+        return { output: JSON.stringify(success({ candidates, warnings })) }
+      } catch (err: unknown) {
+        return { output: feedbackErrorOutput(err) }
+      }
+    },
+  })
+}
+
+function reviewThreadsDeps(cwd: string): ReviewThreadsToolDeps {
+  return { gh: defaultFeedbackGhExec, cwd }
 }
 
 // ---------------------------------------------------------------------------
@@ -9051,6 +9247,10 @@ const UfWorkflowPlugin = {
         post_issue_comment: createPostIssueCommentTool({ gh: defaultFeedbackGhExec, cwd }),
         create_child_issue: createCreateChildIssueTool({ gh: defaultFeedbackGhExec, cwd }),
         write_feedback_triage_artifact: createWriteFeedbackTriageArtifactTool(feedbackReplyDeps(cwd)),
+        resolve_accepted_review_threads: createResolveAcceptedReviewThreadsTool(reviewThreadsDeps(cwd)),
+        fetch_unresolved_thread_count: createFetchUnresolvedThreadCountTool(reviewThreadsDeps(cwd)),
+        resolve_review_thread: createResolveReviewThreadTool(reviewThreadsDeps(cwd)),
+        find_backstop_candidates: createFindBackstopCandidatesTool(reviewThreadsDeps(cwd)),
         uf_delegate_command: createDelegateCommandTool(defaultGitExec, cwd, {
           client: input.client,
           readText: (path: string) => readFile(path, "utf8"),

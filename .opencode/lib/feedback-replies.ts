@@ -44,12 +44,13 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { z } from "zod"
 
 import { classifyGhFailure } from "./gh-error.js"
@@ -1226,17 +1227,90 @@ export function renderFeedbackTriageSummary(
 }
 
 /**
+ * Boundary-aware containment (FTA-FR-004, design D1): both paths
+ * arrive canonicalized (absolute, realpath-resolved), and `path`
+ * is contained by `root` only when it equals `root` or begins
+ * with `root` followed by a path separator. A plain prefix match
+ * would treat `/repo-evil` as contained by `/repo`.
+ */
+function isContainedBy(path: string, root: string): boolean {
+  if (path === root) return true
+  const boundary = root.endsWith(sep) ? root : `${root}${sep}`
+  return path.startsWith(boundary)
+}
+
+/**
+ * Resolve a realpath, mapping any resolution failure to null;
+ * callers decide whether null is an acceptable absence or a
+ * fail-closed condition.
+ */
+function tryRealpath(path: string): string | null {
+  try {
+    return realpathSync(path)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The realpath-resolved roots a symlinked component may point at
+ * (FTA-FR-004, design D1): the canonicalized repository root and,
+ * when it resolves, the checkout's own overlay root
+ * `<parent-of-checkout>/.uf/<checkout-name>`. The overlay root is
+ * derived from the checkout layout alone — never from a symlink's
+ * own target (deriving it from the link's realpath would make the
+ * containment check self-referential and let any attacker-chosen
+ * target pass) and never from caller input. A missing overlay
+ * root is a plain non-overlay checkout, so the repository root
+ * stays the only allowed root; any other resolution failure
+ * returns null so the caller fails closed.
+ */
+function allowedRealpathRoots(checkoutRoot: string): readonly string[] | null {
+  const repoRoot = tryRealpath(checkoutRoot)
+  if (repoRoot === null) return null
+  const overlayRootPath = join(dirname(repoRoot), ".uf", basename(repoRoot))
+  try {
+    return [repoRoot, realpathSync(overlayRootPath)]
+  } catch (err: unknown) {
+    if (isEnoent(err)) return [repoRoot]
+    return null
+  }
+}
+
+/**
+ * Whether one symlinked path component may be written through
+ * (FTA-FR-004, design D1): its fully resolved realpath must be
+ * contained by the repository root or by the checkout's overlay
+ * root. Every way containment cannot be proven — a realpath that
+ * does not resolve (dangling link, loop, permission failure) or
+ * allowed roots that cannot be derived — returns false so the
+ * caller fails closed instead of writing through the link.
+ */
+function symlinkWithinAllowedRoots(checkoutRoot: string, component: string): boolean {
+  const allowedRoots = allowedRealpathRoots(checkoutRoot)
+  if (allowedRoots === null) return false
+  const realpath = tryRealpath(component)
+  if (realpath === null) return false
+  return allowedRoots.some((allowedRoot) => isContainedBy(realpath, allowedRoot))
+}
+
+/**
  * Refuse a symlinked directory component between the repository
- * root and the artifact root's parent (review hardening): the
- * leaf-only lstat checks cannot see a symlinked `.uf` or
- * `.uf/artifacts` — `lstat` on the deeper resolved path follows
- * the link for every component above the leaf, and a missing leaf
- * swallows the check as ENOENT — so the recursive `mkdirSync`
- * could follow the link and create the artifact outside the
- * repository. Every existing component is lstat'ed itself (the
- * link, never its target); a missing component ends the walk
- * because nothing can exist below it, and any other stat failure
- * fails closed.
+ * root and the artifact root directory, inclusive (FTA-FR-004,
+ * design D2): the leaf-only lstat checks cannot see a symlinked
+ * `.uf`, `.uf/artifacts`, or `.uf/artifacts/feedback-triage` —
+ * `lstat` on the deeper resolved path follows the link for every
+ * component above the leaf, and a missing leaf swallows the check
+ * as ENOENT — so the recursive `mkdirSync` could follow the link
+ * and create the artifact outside the repository. Every existing
+ * component is lstat'ed itself (the link, never its target); a
+ * missing component ends the walk because nothing can exist below
+ * it, and any other stat failure fails closed. A symlinked
+ * component is refused unless its fully resolved realpath is
+ * contained by the repository root or by the checkout's own
+ * overlay root (design D1), so an overlay-style `.uf` link keeps
+ * working while a link escaping both roots still blocks the
+ * write.
  */
 function refuseSymlinkedArtifactParents(cwd: string, root: string): void {
   const segments = relative(cwd, root)
@@ -1246,7 +1320,7 @@ function refuseSymlinkedArtifactParents(cwd: string, root: string): void {
   for (const segment of segments) {
     current = join(current, segment)
     try {
-      if (lstatSync(current).isSymbolicLink()) {
+      if (lstatSync(current).isSymbolicLink() && !symlinkWithinAllowedRoots(cwd, current)) {
         throw new FeedbackOperationError(
           "artifact_error",
           `refusing to write through the symlinked parent ${current} of ${FEEDBACK_TRIAGE_ARTIFACT_DIR}`,
@@ -1262,8 +1336,10 @@ function refuseSymlinkedArtifactParents(cwd: string, root: string): void {
  * Write the artifact file atomically (design D5, the
  * `writeFeedbackState` and `write_unleash_summary` precedent): `0o700`
  * recursive mkdir, symlink refusal on every path component from the
- * repository root down (the parent walk, the directory, and the
- * artifact path, all `lstat`), a `0o600` temp file with a
+ * repository root through the artifact root directory (the parent
+ * walk, which accepts a link only inside the repo root or the
+ * checkout's overlay root) and on the artifact path itself (all
+ * `lstat`), a `0o600` temp file with a
  * high-entropy name, then `renameSync`. The file name is derived
  * from a validated integer PR number and a computed round under the
  * fixed artifact root, so traversal is structurally impossible; the
@@ -1280,20 +1356,15 @@ function writeArtifactFile(cwd: string, prNumber: number, round: number, content
         `the resolved artifact path escapes ${FEEDBACK_TRIAGE_ARTIFACT_DIR}/: ${path}`,
       )
     }
-    // Before mkdir can follow them: a symlinked `.uf` or
-    // `.uf/artifacts` passes the leaf checks below — lstat on the
-    // resolved root follows the link — and would escape the repo.
-    refuseSymlinkedArtifactParents(cwd, dirname(root))
-    try {
-      if (lstatSync(root).isSymbolicLink()) {
-        throw new FeedbackOperationError(
-          "artifact_error",
-          `refusing to write into a symlinked ${FEEDBACK_TRIAGE_ARTIFACT_DIR} directory`,
-        )
-      }
-    } catch (err: unknown) {
-      if (!isEnoent(err)) throw err
-    }
+    // Before mkdir can follow them: a symlinked `.uf`,
+    // `.uf/artifacts`, or artifact root directory passes the leaf
+    // check below — lstat on a resolved path follows every link
+    // above the leaf — and could create the artifact outside the
+    // repository. The walk therefore covers every component
+    // through the artifact root directory itself (FTA-FR-004,
+    // design D2) and accepts a link only inside the repo root or
+    // the checkout's overlay root.
+    refuseSymlinkedArtifactParents(cwd, root)
     mkdirSync(root, { recursive: true, mode: 0o700 })
     try {
       if (lstatSync(path).isSymbolicLink()) {

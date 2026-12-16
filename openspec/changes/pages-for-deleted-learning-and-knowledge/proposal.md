@@ -28,8 +28,8 @@ marks the pages gone. Only a full `dewey reindex` clears them
 Part of epic #226. Issue #226 Phase 2 sequences this change after
 #221 (re-ingest on file change) because both touch the same startup
 passes (`reIngestLearnings`, `reIndexKnowledgeStores`) — this
-avoids conflicting PRs. Tracked from jflowers/gh-hud#138; when this
-ships gh-hud can stop treating deleted learnings as a reindex
+avoids conflicting PRs. Requested by a downstream consumer; when this
+ships that consumer can stop treating deleted learnings as a reindex
 signal.
 
 ## What Changes

@@ -36,8 +36,8 @@ learning file format, the frontmatter, or the store schema.
   commands. Learnings are restored at server startup, symmetric with
   knowledge stores (#220's non-goal).
 - Changing the learning file format or frontmatter in any way.
-- gh-hud dropping its `learnings changed` reindex nag — consumer-side
-  work tracked in jflowers/gh-hud#138, not here.
+- A downstream consumer dropping its `learnings changed` reindex nag —
+  consumer-side work tracked in that consumer, not here.
 
 ## Decisions
 

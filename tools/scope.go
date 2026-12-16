@@ -291,7 +291,7 @@ const (
 	// LabelNeedsHumanResolution marks a PR whose rebase or regeneration
 	// conflict requires a human decision (FR-015).
 	LabelNeedsHumanResolution = "needs-human-resolution"
-	// LabelHold keeps tooling from merging a PR (gh-hud's hold_label): a
+	// LabelHold keeps tooling from merging a PR (auto-merge's hold label): a
 	// distill PR whose citation audit fails carries it until a later
 	// run's audit passes (#357).
 	LabelHold = "hold"

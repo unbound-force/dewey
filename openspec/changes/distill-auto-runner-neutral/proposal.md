@@ -50,7 +50,7 @@ trigger is a GitHub Actions template
 (`.github/workflows/dewey-distill.yml.example`, embedded in
 `workflow_templates.go`, scaffolded by `dewey init`) that opens or
 re-triggers a `dewey-distill` issue so that one specific dispatcher
-(gh-hud, a personal project) runs `/dewey-distill-auto #N`. Dewey must
+(a personal project) runs `/dewey-distill-auto #N`. Dewey must
 not depend on or name a particular dispatcher: tools may conform to
 Dewey, not the other way round. The issue also carries nothing the run
 needs — its number is used only to `gh issue comment` the refusal

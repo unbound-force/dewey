@@ -14,7 +14,8 @@ The plugin has since gained two more config sources (opencode-auto-question
 - `$OPENCODE_CONFIG_DIR/auto-question.jsonc` — read after the global
   file and deep-merged over it whenever `OPENCODE_CONFIG_DIR` is set,
   so a tool can ship its agents, guidance and auto-question settings
-  in one directory (gh-hud does this for its supervisor runs).
+  in one directory (an external dispatcher does this for its
+  supervisor runs).
   Arrays replace, so an `agents` key in this file is the effective
   agent list.
 - `$AUTO_QUESTION_CONFIG` — names one file that is used *alone*: the

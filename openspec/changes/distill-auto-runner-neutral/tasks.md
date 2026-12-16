@@ -55,7 +55,7 @@
 - [x] 3.1 README weekly-distill section and AGENTS.md: runner-neutral
   scheduling, supervisor JSON profile, no dispatcher references; reword
   dispatcher mentions in code comments.
-- [x] 3.2 `git grep -n -i gh-hud -- ':!specs' ':!openspec' ':!.uf'`
+- [x] 3.2 `git grep -n -i <dispatcher name> -- ':!specs' ':!openspec' ':!.uf'`
   returns nothing.
 - [x] 3.3 CI-parity gate from `.github/workflows/`: build, vet, race
   tests, Gaze threshold step, golangci-lint.

@@ -12,7 +12,7 @@
 
 - [ ] CHK001 Are requirements specified for dedup invariant — at most one open `dewey-distill` issue — across sequential and overlapping workflow runs? [Spec §FR-003, US1 IS+AS]
 - [ ] CHK002 Are requirements specified for re-trigger behavior (post `<!-- dewey-distill-trigger -->` comment) vs. create-new-issue behavior with distinct Given/When/Then? [Spec §FR-002, US1 AS-2]
-- [ ] CHK003 Are requirements specified for `gh-hud#28` contract exposure (label `dewey-distill`, re-trigger marker, dispatch command `/dewey-distill-auto #{num}` as `autonomy`; no assignee — dispatch keys off the label) without requiring reverse-engineering? [Spec §FR-004, FR-022]
+- [ ] CHK003 Are requirements specified for dispatcher contract exposure (label `dewey-distill`, re-trigger marker, dispatch command `/dewey-distill-auto #{num}` as `autonomy`; no assignee — dispatch keys off the label) without requiring reverse-engineering? [Spec §FR-004, FR-022]
 - [ ] CHK004 Are failure requirements specified when workflow lacks permissions (contents:read, issues:write — least privilege; the job only creates/comments issues, no PR write) or label does not exist? [Plan §Constraints, contracts/workflow-template.md]
 - [ ] CHK005 Are requirements specified for manual re-trigger race (scheduled + `workflow_dispatch` overlap) preserving single-issue invariant? [Spec §Edge Cases, FR-003]
 
@@ -67,7 +67,7 @@
 
 - [ ] CHK038 Are requirements specified for one-time backlog bootstrap (~1,729 uncited since 2026-10-25, themes seeded from existing index) in watched pane before weekly steady state (~500/week peak)? [Spec §FR-020, Edge Cases, Quickstart Backlog]
 - [ ] CHK039 Are requirements specified for performance expectations (scope <2s for ~2k learnings, grouping <5s steady state / <30s backlog, PR body <1s/theme, weekly not latency-critical) as informative guidance not gates? [Plan §Performance Goals]
-- [ ] CHK040 Are requirements specified for graceful composability when `gh-hud` or embeddings/LM unavailable (opt-in copy, tag fallback, no failure, `dewey init` does not auto-install workflow)? [Plan §Constitution Check I, Research D-001 fallback]
+- [ ] CHK040 Are requirements specified for graceful composability when the dispatcher or embeddings/LM unavailable (opt-in copy, tag fallback, no failure, `dewey init` does not auto-install workflow)? [Plan §Constitution Check I, Research D-001 fallback]
 
 ## Notes
 

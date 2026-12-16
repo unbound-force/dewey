@@ -2,15 +2,15 @@
 
 **Feature**: 018-weekly-distill-automation  
 **Date**: 2026-11-15  
-**Depends on**: #203, #204, #194, #150, #147, jflowers/gh-hud#28, jflowers/opencode-supervisor#51
+**Depends on**: #203, #204, #194, #150, #147, an external dispatcher, jflowers/opencode-supervisor#51
 
 ## Decisions
 
 ### D-001: Trigger — shipped template workflow with dedup
 
-**Decision**: Dewey ships `.github/workflows/dewey-distill.yml.example` with `on: schedule` weekly cron (default Mon 09:00 UTC, editable), `workflow_dispatch` manual re-trigger, and `permissions: contents:read, issues:write` (least privilege: the job only reads the repository and creates/comments issues — no PR write). Dedup job lists open issues with label `dewey-distill`; if found posts a comment `<!-- dewey-distill-trigger --> /dewey-distill-auto #N`, else creates the issue with no assignee (the `GITHUB_TOKEN` installation identity cannot resolve `@me`; gh-hud dispatch keys off the label). Copied via `dewey init` docs, not auto-installed.
+**Decision**: Dewey ships `.github/workflows/dewey-distill.yml.example` with `on: schedule` weekly cron (default Mon 09:00 UTC, editable), `workflow_dispatch` manual re-trigger, and `permissions: contents:read, issues:write` (least privilege: the job only reads the repository and creates/comments issues — no PR write). Dedup job lists open issues with label `dewey-distill`; if found posts a comment `<!-- dewey-distill-trigger --> /dewey-distill-auto #N`, else creates the issue with no assignee (the `GITHUB_TOKEN` installation identity cannot resolve `@me`; dispatch keys off the label). Copied via `dewey init` docs, not auto-installed.
 
-**Rationale**: Follows existing Dewey pattern: `dewey init` scaffolds `.opencode/agents/curator.md` when `.opencode/` exists, never overwriting. Opt-in copy respects Constitution I (composability) — repos without gh-hud get no-op issues, no failure.
+**Rationale**: Follows existing Dewey pattern: `dewey init` scaffolds `.opencode/agents/curator.md` when `.opencode/` exists, never overwriting. Opt-in copy respects Constitution I (composability) — repos without a dispatcher get no-op issues, no failure.
 
 **Alternatives**: Built-in scheduler inside Dewey server — rejected: server is not always running; GH Actions is canonical for weekly.
 
@@ -77,5 +77,5 @@
 - #150 explicit supersession
 - #147 anchor drift lint
 - #210 workspace-layout trust display (`.uf/dewey/compiled`) — pending follow-up documented in US6
-- jflowers/gh-hud#28 dispatch, jflowers/opencode-supervisor#51 command-scoped profile
+- an external dispatcher's issue dispatch, jflowers/opencode-supervisor#51 command-scoped profile
 - Existing: `.opencode/agents/curator.md`, `.opencode/commands/dewey-distill.md` (292 lines), `tools/compile.go`, `store/` schema v3

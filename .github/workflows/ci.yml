@@ -19,8 +19,8 @@ concurrency:
 
 jobs:
   # Decides whether build-and-test must run. Pull requests whose files are
-  # all Dewey learnings (.uf/dewey/learnings/*.md), or gh-hud toolkit
-  # rollouts (chore/toolkit-* from jflowers, all under .opencode/), skip
+  # all Dewey learnings (.uf/dewey/learnings/*.md), or toolkit
+  # rollout PRs (chore/toolkit-* from jflowers, all under .opencode/), skip
   # it; everything else runs it. See jflowers/ship's README, pr-scope.yml.
   changes:
     uses: jflowers/ship/.github/workflows/pr-scope.yml@89679f740f9a24b84eeb70d28ccefec616313f01 # v0.13.0

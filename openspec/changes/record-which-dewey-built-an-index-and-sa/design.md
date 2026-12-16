@@ -5,7 +5,7 @@
 The persistent store's `metadata` table (`store/migrate.go`,
 `createSchema`) holds a single key, `schema_version`. Nothing records
 which binary built the index, so after an upgrade that changes what
-indexing stores (#220 in 3.8.0), operators and gh-hud cannot tell which
+indexing stores (#220 in 3.8.0), operators and downstream consumers cannot tell which
 vaults still need `dewey reindex`.
 
 The version plumbing that exists today cannot answer it either:
@@ -50,7 +50,7 @@ flag where each principle shaped the design.
 - Resolve the binary's version from ldflags or build info so mise `go:`
   installs report their real tag (IBP-FR-002).
 - Report the stamp plus a one-field reindex recommendation in
-  `dewey status --json` for gh-hud's teardown check (IBP-FR-003).
+  `dewey status --json` for a downstream consumer's teardown check (IBP-FR-003).
 - Establish the `IndexFormat` bump discipline, documented in AGENTS.md
   (IBP-FR-004).
 - Zero schema change, zero re-embedding, zero startup-behavior change
@@ -59,7 +59,7 @@ flag where each principle shaped the design.
 ### Non-Goals
 
 - No automatic reindex — the output is a recommendation; the operator
-  (or gh-hud) decides.
+  (or a downstream consumer) decides.
 - No release-version comparison anywhere — the format number is the
   only comparison signal (settled decision).
 - No `schema_version` bump or migration — new `metadata` keys only,
@@ -68,8 +68,8 @@ flag where each principle shaped the design.
   behavior.
 - No retroactive format assignment for past releases — `IndexFormat`
   starts at 1; existing indexes count as 0 and are flagged once.
-- No changes to gh-hud — it reads `reindexRecommended` when it adopts
-  the field.
+- No changes to downstream consumers — they read `reindexRecommended`
+  when they adopt the field.
 - Not making `dewey status` heal anything — status stays read-only.
 
 ## Decisions
@@ -191,7 +191,7 @@ The reason is exactly `index format <stored>, this Dewey writes
 top-level keys — `deweyVersion`, `indexFormat`, `reindexRecommended`,
 `reindexReasons` — always present (empty array when not recommended)
 so consumers parse a deterministic shape (Autonomous Collaboration:
-gh-hud reads one field, `reindexRecommended`, with no inference).
+a consumer reads one field, `reindexRecommended`, with no inference).
 camelCase matches the existing top-level status keys
 (`embeddingModel`, `embeddingCoverage`). The text output gains one
 `Indexed by:` line and, when recommended, one `Reindex:` line carrying
@@ -236,7 +236,7 @@ rebuild, and `dewey status` already reports zero counts for that case.
   consumers see only additive keys.
 
 Constitution reference (from the proposal): Autonomous Collaboration —
-gh-hud consumes a self-describing JSON field instead of out-of-band
+a downstream consumer consumes a self-describing JSON field instead of out-of-band
 binary-path knowledge; Composability First — stdlib-only, standalone,
 in-memory mode unaffected; Observable Quality — the index carries its
 own build provenance with deterministic absent-value rules;

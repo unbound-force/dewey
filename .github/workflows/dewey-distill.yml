@@ -7,17 +7,17 @@
 # What it does: every Monday at the time below, the workflow
 # looks for an open issue labeled "dewey-distill". When one exists it
 # posts a re-trigger comment instead of opening a duplicate; otherwise it
-# opens a new issue. gh-hud (jflowers/gh-hud#28) observes that issue and
+# opens a new issue. An external dispatcher watching for that label
 # dispatches "/dewey-distill-auto #<number>" as the "autonomy" agent in
 # a TUI pane. Dewey exposes the contract — the "dewey-distill" label and
-# the dispatch marker in the comment body — and gh-hud owns the dispatch
+# the dispatch marker in the comment body — and the dispatcher owns the dispatch
 # side.
 #
 # The created issue carries no assignee: the workflow runs under the
 # built-in GITHUB_TOKEN, a GitHub App installation identity that cannot
 # resolve "@me", so an --assignee flag would fail the create step under
-# set -eu and the first scheduled run would open no issue at all. gh-hud
-# dispatch keys off the label, not an assignee.
+# set -eu and the first scheduled run would open no issue at all.
+# Dispatch keys off the label, not an assignee.
 #
 # Adoption prerequisites (once per repository):
 #   1. Create the labels:

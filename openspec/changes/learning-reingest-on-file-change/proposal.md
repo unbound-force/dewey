@@ -12,9 +12,8 @@ So a learning edited in place — a `git pull` that fast-forwards the
 repo, a stealth overlay syncing several checkouts — keeps its old body
 and properties in the index until someone runs `dewey reindex`. The
 file on disk is right and the index quietly isn't. This matters
-wherever several checkouts share learnings through git; gh-hud flags
-`learnings changed` and demands a reindex today (jflowers/gh-hud#138)
-and could drop that nag once this ships.
+wherever several checkouts share learnings through git; a downstream consumer
+flags `learnings changed` and demands a reindex today and could drop that nag once this ships.
 
 Issue #220 already solved the same problem for knowledge stores:
 `tools.IndexKnowledgeStore` compares the page's `ContentHash`,
@@ -107,8 +106,8 @@ restart is enough to converge the index.
   models a changed file and converges to it. The test updates to pin
   that convergence. Every other existing re-ingestion test passes
   unmodified.
-- **Consumers**: gh-hud can stop flagging `learnings changed` as a
-  reindex demand (jflowers/gh-hud#138); a server restart suffices.
+- **Consumers**: a downstream consumer can stop flagging `learnings
+  changed` as a reindex demand; a server restart suffices.
 
 ## Constitution Alignment
 

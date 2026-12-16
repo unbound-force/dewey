@@ -81,8 +81,8 @@ unverifiable candidate in this order.
 The plugin ignores files 2–4 when `AUTO_QUESTION_CONFIG` is set. The
 gate still checks them. The gate and the plugin run as different
 processes (A4); a user can launch opencode with a different
-environment from the one `/dewey-distill` runs the gate in (gh-hud,
-for example, sets `OPENCODE_CONFIG_DIR` only for its own runs).
+environment from the one `/dewey-distill` runs the gate in (an external
+dispatcher, for example, sets `OPENCODE_CONFIG_DIR` only for its own runs).
 Checking the union means a file some plugin process may read stays a
 refusal input. The cost is a refusal for a file a particular plugin
 process would ignore, which the user fixes by cleaning that file —

@@ -25,12 +25,12 @@ Least privilege: the job only creates/comments issues and reads the repository �
 
 Steps:
 
-1. `gh issue list --label dewey-distill --state open --json number` → if any, `gh issue comment N --body "<!-- dewey-distill-trigger --> /dewey-distill-auto #N"`; else `gh issue create --label dewey-distill --title "Weekly dewey-distill" --body "Dispatch: /dewey-distill-auto"`. The created issue carries no assignee: the workflow runs as the `GITHUB_TOKEN` installation identity, which cannot resolve `@me` (a `--assignee @me` flag fails the step under `set -eu`), and gh-hud dispatch keys off the `dewey-distill` label, not the assignee.
+1. `gh issue list --label dewey-distill --state open --json number` → if any, `gh issue comment N --body "<!-- dewey-distill-trigger --> /dewey-distill-auto #N"`; else `gh issue create --label dewey-distill --title "Weekly dewey-distill" --body "Dispatch: /dewey-distill-auto"`. The created issue carries no assignee: the workflow runs as the `GITHUB_TOKEN` installation identity, which cannot resolve `@me` (a `--assignee @me` flag fails the step under `set -eu`), and dispatch keys off the `dewey-distill` label, not the assignee.
 2. Dedup invariant: at most one `open` labeled `dewey-distill`.
 
-## gh-hud Dispatch (external)
+## Dispatch (external)
 
-`gh-hud` observing the issue dispatches `/dewey-distill-auto #{num}` as `autonomy` agent (jflowers/gh-hud#28). Contract Dewey exposes: label `dewey-distill`, body marker (no assignee — dispatch keys off the label).
+An external dispatcher observing the issue dispatches `/dewey-distill-auto #{num}` as `autonomy` agent. Contract Dewey exposes: label `dewey-distill`, body marker (no assignee — dispatch keys off the label).
 
 ## Adopting Repo Setup
 

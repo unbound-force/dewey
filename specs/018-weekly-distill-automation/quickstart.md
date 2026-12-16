@@ -16,7 +16,7 @@ gh label create human-gate --color D93F0B --description "Requires code-owner rev
 
 3. Supervisor prerequisite (hard, per jflowers/opencode-supervisor#51): unattended mode requires `opencode-supervisor` support for a `command: dewey-distill-auto` profile in global config (denying `question` and `validated` writes). Until that ships, unattended mode is **not enabled** — the workflow still fires, but the run exits as a no-op, records a run artifact with `no_op_reason: supervisor command profile unavailable`, and posts the notice comment `supervisor command profile unavailable, unattended distill skipped`. No distillation happens and nothing is lost; re-enable by installing the supervisor profile.
 
-4. Install dispatch (optional): `gh-hud` watches `dewey-distill` issues and dispatches `/dewey-distill-auto` as `autonomy`. Dispatch keys off the `dewey-distill` label — the workflow's created issue carries no assignee (the `GITHUB_TOKEN` installation identity cannot resolve `@me`).
+4. Install dispatch (optional): an external dispatcher watches `dewey-distill` issues and dispatches `/dewey-distill-auto` as `autonomy`. Dispatch keys off the `dewey-distill` label — the workflow's created issue carries no assignee (the `GITHUB_TOKEN` installation identity cannot resolve `@me`).
 
 5. Optional policy:
 

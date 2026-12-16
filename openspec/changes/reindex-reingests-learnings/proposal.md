@@ -10,9 +10,9 @@ source — the vault scan and disk sources skip hidden directories — so
 they only come back when `dewey serve` starts and runs
 `reIngestLearnings` and `reIndexKnowledgeStores`. Until then anything
 reading the index (`dewey status`, `dewey search`, a CI job) sees no
-learnings and no curated pages. gh-hud works around it by starting a
-short `dewey serve` after every reindex and waiting for a log line
-(jflowers/gh-hud#138).
+learnings and no curated pages. A downstream consumer works around it
+by starting a short `dewey serve` after every reindex and waiting for
+a log line.
 
 ## What Changes
 
@@ -66,8 +66,8 @@ larger change.
   so no `IndexFormat` bump.
 - **Website**: `dewey reindex` behavior changes (user-visible) — docs
   sync issue required.
-- **Consumers**: gh-hud can drop its post-reindex warm-up
-  (jflowers/gh-hud#138).
+- **Consumers**: a downstream consumer can drop its post-reindex
+  warm-up.
 
 ## Constitution Alignment
 

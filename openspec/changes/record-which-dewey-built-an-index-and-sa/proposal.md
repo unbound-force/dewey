@@ -13,9 +13,9 @@ ldflags-injected `version` var (`main.go`, `var version = "dev"`), which
 is `dev` for every non-GoReleaser build. In particular, mise `go:`
 installs — built with `go install <module>@<tag>`, which stamps the tag
 into `debug.ReadBuildInfo().Main.Version` but not into ldflags — report
-`dev`. gh-hud currently guesses by remembering the resolved binary path
-per checkout, which only works from the first time it looks
-(jflowers/gh-hud#138).
+`dev`. A downstream consumer currently guesses by remembering the
+resolved binary path per checkout, which only works from the first
+time it looks.
 
 The design gate from epic unbound-force/dewey#226 ("how a release
 declares that it changes indexing") is settled in #224's comments:
@@ -139,7 +139,7 @@ compares without parsing.
   unchanged, and existing tests keep passing (epic #226 rules).
 - **No schema change**: new `metadata` keys only; `schema_version`
   stays 3. No migration.
-- **Consumers**: gh-hud's teardown check reads one field
+- **Consumers**: a downstream consumer's teardown check reads one field
   (`reindexRecommended`) instead of inferring from binary paths.
 
 ## Constitution Alignment
@@ -150,8 +150,8 @@ Assessed against the Unbound Force org constitution.
 
 **Assessment**: PASS
 
-The change improves artifact-based collaboration: gh-hud (and any
-operator or agent) learns index freshness from `dewey status --json`
+The change improves artifact-based collaboration: a downstream consumer
+(and any operator or agent) learns index freshness from `dewey status --json`
 — a self-describing, machine-parseable output — instead of
 out-of-band knowledge about binary paths. No runtime coupling is
 introduced; the stamp is data in the index, not a protocol between

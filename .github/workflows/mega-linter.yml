@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Chore PRs (Dewey learnings or gh-hud toolkit rollouts) skip
+  # Chore PRs (Dewey learnings or toolkit rollout PRs) skip
   # MegaLinter. ci.yml's gitleaks job scans those PRs for secrets instead.
   changes:
     uses: jflowers/ship/.github/workflows/pr-scope.yml@89679f740f9a24b84eeb70d28ccefec616313f01 # v0.13.0

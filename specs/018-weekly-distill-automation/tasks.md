@@ -50,15 +50,15 @@
 
 ## Phase 3: User Story 1 - Weekly Scheduled Trigger Opens or Re-triggers a Distill Issue (Priority: P1) 🎯 MVP
 
-**Goal**: Weekly GitHub Action fires, dedups to at most one open `dewey-distill` issue, posts comment `<!-- dewey-distill-trigger --> /dewey-distill-auto #N` if exists else creates issue labeled `dewey-distill` with no assignee (GITHUB_TOKEN cannot resolve `@me`; gh-hud keys off label), exposing contract for `gh-hud#28` dispatch
+**Goal**: Weekly GitHub Action fires, dedups to at most one open `dewey-distill` issue, posts comment `<!-- dewey-distill-trigger --> /dewey-distill-auto #N` if exists else creates issue labeled `dewey-distill` with no assignee (GITHUB_TOKEN cannot resolve `@me`; dispatch keys off label), exposing contract for external dispatch
 
 **Independent Test**: Configure template workflow in fixture repo. Run twice without closing issue → second run posts comment, no second issue. Close and re-run → new issue created. At no point two open issues with label `dewey-distill`.
 
-- [x] T011 [US1] Implement dedup job steps in `.github/workflows/dewey-distill.yml.example`: `gh issue list --label dewey-distill --state open --json number` → if any, `gh issue comment N --body "<!-- dewey-distill-trigger --> /dewey-distill-auto #N"` else `gh issue create --label dewey-distill --title "Weekly dewey-distill" --body "Dispatch: /dewey-distill-auto"` (no assignee — the GITHUB_TOKEN installation identity cannot resolve `@me`, and gh-hud dispatch keys off the label) per contracts/workflow-template.md Behavior steps
-- [x] T012 [US1] Document `gh-hud` dispatch contract in `.github/workflows/dewey-distill.yml.example` header comments and `README.md`/`AGENTS.md`: required label `dewey-distill`, no-assignee convention (GITHUB_TOKEN cannot resolve `@me`; dispatch keys off label), body marker `<!-- dewey-distill-trigger -->`, dispatch command `/dewey-distill-auto #{num}` as `autonomy` agent per FR-002/FR-022/FR-004, research.md D-001, contracts/workflow-template.md gh-hud Dispatch
+- [x] T011 [US1] Implement dedup job steps in `.github/workflows/dewey-distill.yml.example`: `gh issue list --label dewey-distill --state open --json number` → if any, `gh issue comment N --body "<!-- dewey-distill-trigger --> /dewey-distill-auto #N"` else `gh issue create --label dewey-distill --title "Weekly dewey-distill" --body "Dispatch: /dewey-distill-auto"` (no assignee — the GITHUB_TOKEN installation identity cannot resolve `@me`, and dispatch keys off the label) per contracts/workflow-template.md Behavior steps
+- [x] T012 [US1] Document the dispatch contract in `.github/workflows/dewey-distill.yml.example` header comments and `README.md`/`AGENTS.md`: required label `dewey-distill`, no-assignee convention (GITHUB_TOKEN cannot resolve `@me`; dispatch keys off label), body marker `<!-- dewey-distill-trigger -->`, dispatch command `/dewey-distill-auto #{num}` as `autonomy` agent per FR-002/FR-022/FR-004, research.md D-001, contracts/workflow-template.md Dispatch
 - [x] T013 [US1] Add workflow template adoption documentation in `README.md` and `AGENTS.md`: prerequisites CODEOWNERS + ruleset 26764121 (#194), labels `dewey-distill` + `human-gate` creation, copy command `cp .github/workflows/dewey-distill.yml.example .github/workflows/dewey-distill.yml` per FR-022, quickstart.md Enable steps 1-3
 - [x] T014 [US1] Create fixture test for dedup invariant in `tools/rolling_pr_test.go` or `.github/workflows/dewey-distill.yml.example` validation test: 4-week simulated schedule with overlapping triggers, assert at most one open `dewey-distill` issue per SC-002, second trigger → comment not duplicate per contracts/workflow-template.md Tests
-- [x] T015 [US1] Verify `dewey init` does not auto-install workflow but documents opt-in copy per research.md D-001 rationale (composability, no-op without gh-hud) and FR-001
+- [x] T015 [US1] Verify `dewey init` does not auto-install workflow but documents opt-in copy per research.md D-001 rationale (composability, no-op without a dispatcher) and FR-001
 
 ---
 
@@ -124,12 +124,12 @@
 
 ## Phase 8: User Story 6 - Human Vouch via Merge and Interactive Distill Preservation (Priority: P2)
 
-**Goal**: Vouch = merge of rolling theme PR containing `tier: validated` approved by code owner via #203 blob equality (existing behavior, not reimplemented), the merged PR is the vouch recorded in git and the derivation mechanism yields `validated` (verified via `vault.DeriveEffectiveTier` with a workspace pathspec — the doctor/status display covers vault-root layouts only pending unbound-force/dewey#210, per spec.md US6 known limitation), PR merged at draft stays draft, reviewer suggestion via `gh-hud` feedback applies validated edit, interactive `/dewey-distill` both HUMAN_GATE questions preserved
+**Goal**: Vouch = merge of rolling theme PR containing `tier: validated` approved by code owner via #203 blob equality (existing behavior, not reimplemented), the merged PR is the vouch recorded in git and the derivation mechanism yields `validated` (verified via `vault.DeriveEffectiveTier` with a workspace pathspec — the doctor/status display covers vault-root layouts only pending unbound-force/dewey#210, per spec.md US6 known limitation), PR merged at draft stays draft, reviewer suggestion via the dispatcher's feedback task applies validated edit, interactive `/dewey-distill` both HUMAN_GATE questions preserved
 
-**Independent Test**: Open fixture theme PR draft, simulate reviewer `tier: validated` suggestion via `gh-hud` feedback → only validated edit applied, after merge the derivation mechanism yields `validated` verified directly via `vault.DeriveEffectiveTier` with a workspace pathspec per #203 (not the `dewey doctor` display — see spec.md US6 known limitation); interactive `/dewey-distill` shows both HUMAN_GATE questions
+**Independent Test**: Open fixture theme PR draft, simulate reviewer `tier: validated` suggestion via the dispatcher's feedback task → only validated edit applied, after merge the derivation mechanism yields `validated` verified directly via `vault.DeriveEffectiveTier` with a workspace pathspec per #203 (not the `dewey doctor` display — see spec.md US6 known limitation); interactive `/dewey-distill` shows both HUMAN_GATE questions
 
 - [x] T040 [US6] Document and rely on existing #203 git-is-source-of-record trust derivation (no code reimplementation) in `vault/DeriveEffectiveTier` + `gitref/TierBlobResolver` + `dewey status`/`dewey doctor` display: merge of CODEOWNERS-approved PR with `tier: validated` → the merged PR is the vouch recorded in git and the #203 blob-equality derivation mechanism yields `validated`; merged at draft stays draft eligible for future re-promotion per FR-019, spec.md US6 AS1-2, research.md References, plan.md Constraints. Document the known limitation honestly per spec.md US6: the doctor/status vouch-display covers vault-root `compiled/`/`knowledge/` layouts today, while distill articles live at `.uf/dewey/compiled/<theme>.md` (workspace layout) where the merge-vouch is recorded in git but not yet surfaced by `dewey status`/`dewey doctor` pending unbound-force/dewey#210 — do NOT assert the display for workspace-layout articles, do NOT move distill articles to vault-root `compiled/`, do NOT reimplement #203's trust derivation
-- [x] T041 [US6] Validate `gh-hud` feedback task integration for reviewer vouch in rolling PR: reviewer posts `tier: validated` via suggestion/review comment → `gh-hud` feedback task updates frontmatter on PR branch, unrelated comment produces no file change per spec.md US6 IS, data-model.md RollingPR transitions
+- [x] T041 [US6] Validate dispatcher feedback task integration for reviewer vouch in rolling PR: reviewer posts `tier: validated` via suggestion/review comment → the dispatcher's feedback task updates frontmatter on PR branch, unrelated comment produces no file change per spec.md US6 IS, data-model.md RollingPR transitions
 - [x] T042 [US6] Add e2e verification in fixture repo per SC-007: schedule fires → issue opened/dispatched → scope computed → theme PRs opened → human merges one → verify the derivation mechanism directly through the seam the indexing routes use — a blob resolver built by `gitref.NewPageBlobResolver(ctx, opts, []string{".uf/dewey/compiled"})` feeding `vault.DeriveEffectiveTier` (the `tools/curate.go` `IndexKnowledgeStore` precedent composes the same pair for its store-relative pathspec) — yielding `validated` per #203 blob equality, without manual intervention beyond final merge — do NOT assert the `dewey doctor` display for workspace-layout articles (spec.md US6 known limitation, unbound-force/dewey#210); separate run verifies interactive `/dewey-distill` both HUMAN_GATE questions appear with full tool set per FR-018, SC-007, contracts/distiller-allowlist.md Interactive
 
 ---
@@ -161,7 +161,7 @@
 
 **User Story Dependencies**
 
-- US1 (Weekly Trigger): No Go dependency beyond template + docs; enables gh-hud dispatch contract
+- US1 (Weekly Trigger): No Go dependency beyond template + docs; enables the external dispatch contract
 - US2 (Scope): Depends on Foundational types + gitref ls-tree; required for US3/US4
 - US3 (Grouping): Depends on US2 ScopeSet + embeddings/tag fallback + supersession links
 - US4 (Rolling PRs): Depends on US3 Themes + US2 Scope; produces review queue per article
@@ -188,7 +188,7 @@
 ```bash
 # Launch all parallel setup for US1 together:
 Task: "Add dedup job steps to workflow template at .github/workflows/dewey-distill.yml.example"
-Task: "Document gh-hud dispatch contract in README.md and AGENTS.md"
+Task: "Document the dispatch contract in README.md and AGENTS.md"
 Task: "Create fixture dedup invariant test in tools/rolling_pr_test.go"
 ```
 

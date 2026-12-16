@@ -1,0 +1,40 @@
+# Fails when a name that must stay out of this repository appears in a
+# tracked file, or in a pull request's title or body. The pattern is
+# split in two so this file doesn't match itself.
+name: Name guard
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  name-guard:
+    name: Name guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check files and the PR text
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -uo pipefail
+          pattern='gh[-_ ]?h''ud'
+          status=0
+          if git grep -n -I -i -E "$pattern"; then
+            echo "::error::a disallowed name appears in the files listed above"
+            status=1
+          fi
+          if printf '%s\n%s\n' "${PR_TITLE:-}" "${PR_BODY:-}" | grep -i -E -q "$pattern"; then
+            echo "::error::a disallowed name appears in the pull request title or body"
+            status=1
+          fi
+          exit "$status"

@@ -25,13 +25,19 @@ a good AGENTS.md, every agent session starts from cold context.
 - `/uf.agent-brief create` → Force create mode (overwrite)
 - `/uf.agent-brief audit` → Force audit mode (read-only)
 
+## User Input
+
+```text
+$ARGUMENTS
+```
+
 ## Instructions
 
 ### Step 1: Mode Detection
 
 1. Check if AGENTS.md exists at the repository root.
 
-2. Parse the user's argument (if any):
+2. Parse the User Input block above (if any):
    - `create` → force create mode
    - `audit` → force audit mode
    - No argument → auto-detect based on file existence

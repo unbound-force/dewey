@@ -663,8 +663,9 @@ sections instead of embedding their text.
 5. Load the `dispatch-advisor` skill (invoke the
    `skill` tool with name `dispatch-advisor`), then
    call `plan_review_dispatch` with mode `specs`,
-   `full: false`, `augment: false`, and the
-   `changed_files` list. Display the plan JSON exactly
+   `full: false`, no `augment` field (the review
+   matrix's `risk_augmentation` setting decides), and
+   the `changed_files` list. Display the plan JSON exactly
    as returned. Proceed only when the plan status is
    `ready`, `workflow_result` is null, and `errors` is
    empty; otherwise finalize the failed dispatch, then
@@ -1703,8 +1704,9 @@ text.
       (fail-closed).
    e. Load the `dispatch-advisor` skill, then call
       `plan_review_dispatch` with mode `code`,
-      `full: false`, `augment: false`, and the
-      `changed_files` list. Display the plan JSON
+      `full: false`, no `augment` field (the review
+      matrix's `risk_augmentation` setting decides), and
+      the `changed_files` list. Display the plan JSON
       exactly as returned. Proceed only when the plan
       status is `ready`, `workflow_result` is null, and
       `errors` is empty; otherwise finalize the failed

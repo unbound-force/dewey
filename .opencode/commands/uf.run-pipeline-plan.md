@@ -182,8 +182,9 @@ parented child sessions:
 2. **Delegation 2** (`/uf.finale`): DELEGATE with
    `command_path: ".opencode/commands/uf.finale.md"` and a
    prompt carrying the work item's context (title,
-   description, issue reference(s), and that the PR
-   targets the parent `unbound-force/unbound-force` repo),
+   description, issue reference(s), and the PR target
+   per the PR targeting guardrail: the fork parent when
+   `origin` is a fork, else `origin`),
    only after the `/uf.unleash` run presents the demo
    block. `/uf.finale` runs nine steps: branch safety
    gate, check for changes and stage, commit message,
@@ -249,7 +250,7 @@ at each boundary:
 
 | Boundary | VERIFY on disk |
 |---|---|
-| Before `/uf.finale` | The working tree is on the item's feature branch (not `main`), and any untracked `internal/scaffold/AGENTS.md` has been removed (Stray file removal) |
+| Before `/uf.finale` | The working tree is on the item's feature branch (not `main`); when `uf_workflow_project_context` returns `applyUFOnlyRules: true`, any untracked `internal/scaffold/AGENTS.md` has also been removed (Stray file removal) |
 | After `/uf.finale` | A PR exists for the branch; the tree is back on `main` and clean |
 
 **On failure**: route the item through the blocked-item
@@ -414,11 +415,6 @@ PR (see Tracking).
 
 These rules are non-negotiable:
 
-- **Scaffold drift sync**: Any file under
-  `.opencode/commands/` or `openspec/` that changes
-  MUST have its `internal/scaffold/assets/...` copy
-  synced byte-identical, or `TestEmbeddedAssets_MatchSource`
-  fails.
 - **Explicit staging**: The orchestrator stages and
   commits nothing — staging happens inside the
   delegated `/uf.finale` child via `uf_finale_stage`.
@@ -426,14 +422,16 @@ These rules are non-negotiable:
   it ever stages, it MUST use explicit file paths.
   At the orchestrator level, `git add -A` and
   `git add .` are forbidden.
-- **Stray file removal**: Remove any untracked
-  `internal/scaffold/AGENTS.md` before staging. Never
-  commit it.
 - **No force-push**: `git push --force` is forbidden.
   Only `git push --force-with-lease` is allowed.
-- **PR targeting**: PRs MUST target the parent
-  `unbound-force/unbound-force` repo with head
-  `jflowers:<branch>`.
+- **PR targeting**: The PR target comes from
+  `/uf.finale`'s fork detection (`uf_finale_pr_context`
+  returns `isFork` and `forkParent`), never from a
+  hardcoded repository or owner. When `origin` is a
+  fork, the PR targets the fork parent (`forkParent`)
+  with head `<fork-owner>:<branch>`; otherwise it
+  targets `origin` itself. `/uf.finale` asks the human
+  to confirm the target on a fork.
 - **Closes-linkage backstop**: `/uf.finale` threads
   `Closes #<issue>` into the PR body from
   `originating_issue` in `.openspec.yaml` (recorded by
@@ -446,6 +444,26 @@ These rules are non-negotiable:
   repair.
 - **No auto-merge**: The PR MUST NOT be merged
   automatically. It stays open for human review.
+
+**uf repository only**: The two rules below apply only
+when `uf_workflow_project_context` returns
+`applyUFOnlyRules: true` — true when the project root
+contains `internal/scaffold/assets/` (the
+`unbound-force/unbound-force` repository and its
+forks, where `uf init`'s embedded copies live). In
+every other project the tool returns
+`applyUFOnlyRules: false`: skip them. A probe failure
+returns `PROBE_ERROR` — treat it as "the check did not
+run", never as true or false.
+
+- **Scaffold drift sync**: Any file under
+  `.opencode/commands/` or `openspec/` that changes
+  MUST have its `internal/scaffold/assets/...` copy
+  synced byte-identical, or `TestEmbeddedAssets_MatchSource`
+  fails.
+- **Stray file removal**: Remove any untracked
+  `internal/scaffold/AGENTS.md` before staging. Never
+  commit it.
 
 <!-- instruction-lint-disable-next-line IL-050 -- pin-anchored duplication: synthetic prompt guard intentionally mirrored in 6 command/agent locations (tracked by TestCommandContracts_SyntheticPromptNotConsent) -->
 Compaction and synthetic continue prompts (including

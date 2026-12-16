@@ -237,7 +237,8 @@ Load the `dispatch-advisor` skill, then call
 - command mode `code` or `specs`;
 - every discovered `divisor-*` agent name;
 - the parsed `full` value;
-- `augment: false`;
+- no `augment` field (the review matrix's `risk_augmentation`
+  setting decides);
 - raw `changed_files` from the immutable reviewed diff; and
 - no issue input.
 

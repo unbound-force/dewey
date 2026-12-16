@@ -10,6 +10,12 @@ request number. You resolve the merge conflict on the PR's head
 branch by rebasing it onto its base branch, so that once the PR is
 approved it can be merged with a rebase.
 
+## User Input
+
+```text
+$ARGUMENTS
+```
+
 <protect>
 
 > **Session-resume guard**: If this session was resumed
@@ -25,11 +31,12 @@ approved it can be merged with a rebase.
 - **PR number** (required): The GitHub pull request number to fix
   (e.g., `42`).
 
-**Argument parsing** (before any tool calls): Check the user's
-message for a PR number argument. Validate that it matches
+**Argument parsing** (before any tool calls): Check the User Input
+block above for a PR number argument. Validate that it matches
 `^[1-9][0-9]*$` (positive integer, no leading zeros). If the
-argument is missing, invalid, zero, negative, or contains
-non-numeric characters: **STOP** with error:
+User Input block is empty or the argument is invalid, zero,
+negative, or contains non-numeric characters: **STOP** with
+error:
 
 > "Invalid PR number. Must be a positive integer."
 

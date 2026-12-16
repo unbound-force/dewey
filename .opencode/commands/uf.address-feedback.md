@@ -10,6 +10,12 @@ You are a token-efficient feedback analyst. The user will provide a PR number or
 
 The command follows four sequential phases (Ingest → Assess → Triage → Execute). Phases are not independently invocable — run all four in sequence every invocation.
 
+## User Input
+
+```text
+$ARGUMENTS
+```
+
 <protect>
 
 > **SESSION-RESUME GUARD**: If this session has been resumed
@@ -31,12 +37,15 @@ The command follows four sequential phases (Ingest → Assess → Triage → Exe
 
 - **PR number** (optional): The pull request number to address feedback for (e.g., `42`). If omitted, auto-detect the open PR for the current branch.
 
-**Argument parsing** (before any tool calls): Check the user's
-message for a PR number argument. If present, set `PR_NUMBER`
-to that value immediately. `PR_NUMBER` MUST be a positive
-integer (digits only) — any other form is an argument error:
-**STOP** and report it. All subsequent steps use `<PR_NUMBER>`
-— no auto-detection commands are needed or permitted.
+**Argument parsing** (before any tool calls): Check the User
+Input block above for a PR number argument. If present, set
+`PR_NUMBER` to that value immediately. If the User Input block
+is empty, no PR number was provided — proceed to auto-detection
+as described below. `PR_NUMBER` MUST be a positive integer
+(digits only) — any other form is an argument error: **STOP**
+and report it. All subsequent steps use `<PR_NUMBER>` — no
+auto-detection commands are needed or permitted when a PR
+number was supplied.
 
 ---
 
@@ -417,7 +426,8 @@ Load the `dispatch-advisor` skill, then call `plan_review_dispatch` with:
 - `mode: "feedback"`;
 - every discovered `divisor-*` agent name;
 - `full: false` because this command has no `--full` argument;
-- `augment: false`;
+- no `augment` field (the review matrix's `risk_augmentation`
+  setting decides);
 - `changed_files` equal to the signal's sorted affected-file objects, mapped
   exactly to `{path, additions, deletions}`; and
 - no `issue` field.

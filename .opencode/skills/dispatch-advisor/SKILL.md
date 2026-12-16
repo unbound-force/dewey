@@ -27,7 +27,7 @@ Pass these raw inputs to `plan_review_dispatch`:
 | `mode` | `code`, `specs`, `triage`, `feedback`, or `test` |
 | `discovered_agents` | Every discovered `divisor-*` agent name; do not pre-prune |
 | `full` | Whether the validated command arguments contain `--full` |
-| `augment` | Explicit caller opt-in to configured risk augmentation |
+| `augment` | Omit to follow the matrix's `risk_augmentation.enabled`; `augment: false` suppresses matrix-enabled augmentation for one plan; `augment: true` never enables it against a disabled matrix |
 | `changed_files` | For non-triage modes, path plus inserted/deleted counts for each changed file |
 | `issue` | For triage, raw title, nullable body, and comments with numeric id, creation time, and body |
 
@@ -58,8 +58,9 @@ with stable agent-name and run-sequence ordering. Every entry records:
 Explicit arrays replace advisor-generated runs. Agents absent from both
 explicit and advisor configuration receive one host-model run. Profile and
 run variants are already resolved in the plan. Duplicate model/variant
-pairs are omitted with provenance. Risk augmentation occurs only when the
-caller opts in and matrix policy permits it.
+pairs are omitted with provenance. Risk augmentation follows the matrix's
+`risk_augmentation` block: it adds one adjacent-tier run for a listed agent
+whose change qualifies, unless the caller passes `augment: false`.
 
 Content-capability personas never receive assessment runs. Adversary and
 Guard remain baseline reviewers. Other review personas require their

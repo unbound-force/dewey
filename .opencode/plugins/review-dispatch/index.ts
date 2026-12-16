@@ -401,7 +401,10 @@ const PlanInputSchema = z
     mode: z.enum(["code", "specs", "triage", "feedback", "test"]),
     discovered_agents: uniqueArray(AgentNameSchema, 64),
     full: z.boolean().optional().default(false),
-    augment: z.boolean().optional().default(false),
+    // Omitted: follow the matrix's risk_augmentation.enabled (#1561).
+    // augment: false suppresses matrix-enabled augmentation for this
+    // plan; augment: true never enables it against a disabled matrix.
+    augment: z.boolean().optional(),
     changed_files: z.array(ChangedFileSchema).max(100_000).optional(),
     issue: IssueContentSchema.optional(),
   })
@@ -1783,7 +1786,7 @@ function addAugmentation(
       ...resolved,
       profileName: tier,
       reasonCode: "risk-augmentation",
-      reason: `opt-in risk augmentation selected adjacent ${tier} profile`,
+      reason: `risk augmentation selected adjacent ${tier} profile`,
       validationErrors: [],
     },
   ]
@@ -1843,7 +1846,7 @@ function failedPlan(
     mode: input.mode,
     matrix_mode: matrixMode(input.mode),
     full: input.full,
-    augmentation_requested: input.augment,
+    augmentation_requested: input.augment ?? false,
     change_profile: profile,
     limits: { ...DEFAULT_LIMITS },
     entries: [],
@@ -2100,6 +2103,8 @@ function buildPlan(
 ): DispatchPlan {
   const mode = matrixMode(input.mode)
   const limits = limitsFor(matrix)
+  // Risk augmentation follows the matrix unless suppressed with augment: false (#1561).
+  const augment = input.augment ?? matrix.risk_augmentation?.enabled === true
   const byAgent = new Map(manifest.reviewers.map((reviewer) => [reviewer.agent, reviewer]))
   const entries: PlanEntry[] = []
   const omissions: PlanOmission[] = []
@@ -2157,7 +2162,7 @@ function buildPlan(
   for (const agent of [...capResult.keep].sort()) {
     includedAgents.add(agent)
     const initialRuns = input.full ? fullPanelRuns(matrix) : baseRuns(matrix, mode, agent)
-    const augmented = addAugmentation(matrix, agent, profile, input.augment, input.full, initialRuns)
+    const augmented = addAugmentation(matrix, agent, profile, augment, input.full, initialRuns)
     const deduplicated = deduplicateRuns(agent, augmented)
     omissions.push(...deduplicated.omissions)
     if (agent === "divisor-curator" && deduplicated.runs.length > 1) {
@@ -2280,7 +2285,7 @@ function buildPlan(
     mode: input.mode,
     matrix_mode: mode,
     full: input.full,
-    augmentation_requested: input.augment,
+    augmentation_requested: augment,
     change_profile: profile,
     limits,
     entries,
@@ -3371,7 +3376,7 @@ export function createPlanReviewDispatchTool(
       mode: PlanInputSchema.shape.mode,
       discovered_agents: PlanInputSchema.shape.discovered_agents,
       full: z.boolean().optional().default(false),
-      augment: z.boolean().optional().default(false),
+      augment: z.boolean().optional(),
       changed_files: PlanInputSchema.shape.changed_files,
       issue: PlanInputSchema.shape.issue,
     },

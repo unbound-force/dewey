@@ -7,6 +7,12 @@ description: "Review PR #$ARGUMENTS — alignment, security, and constitution co
 
 You are a token-efficient code reviewer. The user will provide a PR number or you will auto-detect it from the current branch. Delegate deterministic checks to local tools and CI results first, then dispatch the PR through the full Divisor review council for multi-persona AI analysis.
 
+## User Input
+
+```text
+$ARGUMENTS
+```
+
 <protect>
 
 > **Session-resume guard**: If this session was resumed
@@ -26,11 +32,14 @@ You are a token-efficient code reviewer. The user will provide a PR number or yo
   that it posted nothing, as JSON to `<path>` (Step 8e).
 
 **Argument parsing** (before any tool calls): Check the
-user's message for a PR number argument. If present, set
-`PR_NUMBER` to that value immediately. All subsequent steps
-use `<PR_NUMBER>` — no auto-detection commands are needed
-or permitted. Set `BODY_ONLY` when `--body-only` is present and
-`RESULT_PATH` to the value after `--result` when it is present.
+User Input block above for a PR number argument. If present,
+set `PR_NUMBER` to that value immediately. If the User Input
+block is empty, no PR number was provided — proceed to
+auto-detection as described below. All subsequent steps use
+`<PR_NUMBER>` — no auto-detection commands are needed or
+permitted when a PR number was supplied. Set `BODY_ONLY` when
+`--body-only` is present and `RESULT_PATH` to the value after
+`--result` when it is present.
 When `--result` is present, every exit from this command ends with
 Step 8e: a STOP that ends the command is an exit; a STOP of a
 sub-step after which the command continues is not.
@@ -583,7 +592,8 @@ Call `plan_review_dispatch` with:
 - command mode `code`;
 - every discovered `divisor-*` agent name;
 - `full: false`;
-- `augment: false`;
+- no `augment` field (the review matrix's `risk_augmentation`
+  setting decides);
 - raw `changed_files` from the immutable reviewed diff (paths plus inserted/deleted counts from Step 2); and
 - no issue input.
 

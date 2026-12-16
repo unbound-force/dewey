@@ -21,6 +21,18 @@ locations.
 or after updating the OpenSpec CLI (`npm update`). Safe to re-run
 -- idempotent.
 
+## User Input
+
+```text
+$ARGUMENTS
+```
+
+## Arguments
+
+- **No required arguments**: This command customizes OpenSpec project files in place. Any content in the User Input block is ignored.
+
+**Argument handling**: Check the User Input block above; this command takes no PR or issue number. If the block contains text it is ignored — proceed to the steps below. An empty block is the expected case.
+
 ## Instructions
 
 <protect>

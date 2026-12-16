@@ -9,6 +9,12 @@ You are a token-efficient CI repair engineer. The user will provide a PR number 
 
 The command follows six sequential phases (Prerequisites and PR Resolution → Diagnosis → Rebase Path → Gated Fix Loop → Flaky/Infra Rerun Path → Final Verification). Phases are not independently invocable — run all six in sequence every invocation. Phase 3 and Phase 5 are conditional paths selected by the Phase 2 diagnosis; the command passes through every phase in order regardless.
 
+## User Input
+
+```text
+$ARGUMENTS
+```
+
 <protect>
 
 > **SESSION-RESUME GUARD**: If this session has been resumed
@@ -28,11 +34,13 @@ The command follows six sequential phases (Prerequisites and PR Resolution → D
 
 - **PR number** (optional): The pull request number whose failing CI checks to fix (e.g., `42`). If omitted, the command auto-detects the open PR for the current branch.
 
-**Argument parsing** (before any tool calls): Check the
-user's message for a PR number argument. If present, set
-`PR_NUMBER` to that value immediately. All subsequent steps
-use `<PR_NUMBER>` — no auto-detection commands are needed
-or permitted.
+**Argument parsing** (before any tool calls): Check the User
+Input block above for a PR number argument. If present, set
+`PR_NUMBER` to that value immediately. If the User Input block
+is empty, no PR number was provided — proceed to auto-detection
+as described below. All subsequent steps use `<PR_NUMBER>` — no
+auto-detection commands are needed or permitted when a PR number
+was supplied.
 
 ---
 

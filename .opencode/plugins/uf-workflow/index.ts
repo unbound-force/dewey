@@ -2395,6 +2395,75 @@ export interface UnleashBranchGateData {
   change_name: string
 }
 
+// ---------------------------------------------------------------------------
+// uf_workflow_project_context tool
+// ---------------------------------------------------------------------------
+
+/** Directory whose presence marks a uf repository (canonical or fork). */
+const SCAFFOLD_ASSETS_DIR = "internal/scaffold/assets"
+
+/**
+ * Structured output from uf_workflow_project_context: the tool-derived
+ * applicability booleans for the uf-repository-only guardrails. The
+ * scaffold-asset existence check is executed by the tool (DE-001
+ * extraction, review round 2 of PR #1534); consuming prose defers to
+ * these values instead of re-deriving the check.
+ */
+export interface ProjectContextData {
+  scaffoldAssets: boolean
+  applyUFOnlyRules: boolean
+}
+
+/**
+ * Factory that creates the uf_workflow_project_context tool with
+ * injectable working directory and file-existence checker for
+ * testability.
+ *
+ * Error contract: a probe failure surfaces as an explicit PROBE_ERROR
+ * failure, never a silent boolean — consuming commands MUST treat
+ * PROBE_ERROR as "the check did not run", not as true or false.
+ *
+ * @param cwd Project root the applicability check resolves against.
+ * @param fileExists File-existence checker for the scaffold-asset dir.
+ * @returns The uf_workflow_project_context tool.
+ */
+export function createProjectContextTool(
+  cwd: string,
+  fileExists: FileExists,
+): ReturnType<typeof tool> {
+  return tool({
+    description:
+      "Report this project's uf-repository applicability as " +
+      "{scaffoldAssets, applyUFOnlyRules}. applyUFOnlyRules is true " +
+      "when the project root contains internal/scaffold/assets/ (the " +
+      "unbound-force/unbound-force repository and its forks, where " +
+      "`uf init`'s embedded copies live) — the uf-repository-only " +
+      "guardrails in uf.run-pipeline-plan (scaffold drift sync, stray " +
+      "file removal) apply; false means skip them. A probe failure " +
+      "returns PROBE_ERROR, never a silent boolean.",
+    execute: async () => {
+      try {
+        const scaffoldAssets = fileExists(resolve(cwd, SCAFFOLD_ASSETS_DIR))
+        const data: ProjectContextData = {
+          scaffoldAssets,
+          applyUFOnlyRules: scaffoldAssets,
+        }
+        return { output: JSON.stringify(success(data)) }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          output: JSON.stringify(
+            failure(
+              `check scaffold assets: ${msg}`,
+              { retryable: false, code: "PROBE_ERROR" },
+            ),
+          ),
+        }
+      }
+    },
+  })
+}
+
 /**
  * Factory that creates the uf_unleash_branch_gate tool with injectable
  * git executor, working directory, and file-existence checker for
@@ -9222,6 +9291,7 @@ const UfWorkflowPlugin = {
     return {
       tool: {
         resolve_base_ref: createResolveBaseRefTool(defaultGitExec, cwd),
+        uf_workflow_project_context: createProjectContextTool(cwd, defaultFileExists),
         checkpoint: createCheckpointTool(defaultGitExec, cwd, { client: input.client }),
         get_progress: createGetProgressTool(defaultGitExec, cwd),
         clear_progress: createClearProgressTool(defaultGitExec, cwd),

@@ -1,6 +1,13 @@
 # Fails when a name that must stay out of this repository appears in a
-# tracked file, or in a pull request's title or body. The pattern is
-# split in two so this file doesn't match itself.
+# tracked file's contents or path, or in a pull request's title or body.
+# The pattern is split in two so this file doesn't match itself.
+#
+# Scope: text files and paths in the checkout, plus the PR title and body.
+# Binary files, issues, comments and branch names aren't checked. This
+# check is a signal, not a required status check.
+#
+# It fails closed: a search that errors (exit 2 or higher) fails the run
+# instead of reading as "no match".
 name: Name guard
 
 on:
@@ -8,6 +15,12 @@ on:
     types: [opened, edited, synchronize, reopened]
   push:
     branches: [main]
+
+# Never cancel a run in progress: cancelling a failing run would erase
+# its verdict.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -27,14 +40,34 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -uo pipefail
-          pattern='gh[-_ ]?h''ud'
+          pattern='gh[-_[:space:]]*h''ud'
           status=0
-          if git grep -n -I -i -E "$pattern"; then
-            echo "::error::a disallowed name appears in the files listed above"
-            status=1
-          fi
-          if printf '%s\n%s\n' "${PR_TITLE:-}" "${PR_BODY:-}" | grep -i -E -q "$pattern"; then
-            echo "::error::a disallowed name appears in the pull request title or body"
-            status=1
-          fi
+
+          # check MATCH_RC LABEL: 0 is a match, 1 is clean, anything
+          # else is a search error, which also fails.
+          check() {
+            if [ "$1" -eq 0 ]; then
+              echo "::error::a disallowed name appears in $2"
+              status=1
+            elif [ "$1" -ne 1 ]; then
+              echo "::error::name guard search of $2 failed (exit $1)"
+              status=1
+            fi
+          }
+
+          rc=0
+          git grep -n -I -i -E "$pattern" || rc=$?
+          check "$rc" "the files listed above"
+
+          rc=0
+          git ls-files | grep -i -E "$pattern" || rc=$?
+          check "$rc" "the file paths listed above"
+
+          # No -q: grep reads to the end, so printf never takes SIGPIPE
+          # on a long body and a match can't read as a pass.
+          rc=0
+          printf '%s\n%s\n' "${PR_TITLE:-}" "${PR_BODY:-}" \
+            | grep -i -E "$pattern" >/dev/null || rc=$?
+          check "$rc" "the pull request title or body"
+
           exit "$status"

@@ -88,6 +88,179 @@ function parseRevCount(output: string): number {
 }
 
 // ---------------------------------------------------------------------------
+// GitHub remote-URL slug parsing (uf_finale_pr_context fork detection;
+// fix-finale-fork-detection design.md D1-D3)
+// ---------------------------------------------------------------------------
+
+/** Length bound for a resolved remote URL, applied after trimming (D1). */
+const REMOTE_URL_MAX_LENGTH = 2048
+
+/**
+ * Control characters (C0 controls and DEL, null bytes included) never
+ * appear in a legitimate git remote URL body; their presence marks the
+ * value as unparseable so it takes the no-argument fallback (D1).
+ */
+const REMOTE_URL_CONTROL_PATTERN = /[\x00-\x1f\x7f]/
+
+/**
+ * GitHub owner allow-list (D3): alphanumeric start, single interior
+ * hyphens, at most 39 characters. A segment failing this pattern never
+ * reaches a gh command string.
+ */
+const GITHUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/
+
+/**
+ * GitHub repository-name allow-list (D3): alphanumeric start, then
+ * alphanumerics, `.`, `_`, `-`.
+ */
+const GITHUB_REPO_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+
+/** Validated `owner/name` pair parsed from a GitHub remote URL. */
+interface GithubRepoSlug {
+  readonly owner: string
+  readonly name: string
+}
+
+/** Parsed `gh repo view --json isFork,parent` result (D2). */
+interface GhRepoViewResult {
+  readonly isFork: boolean
+  readonly forkParent: { owner: string; repo: string } | null
+}
+
+/**
+ * Validate an owner/name pair against the GitHub segment allow-lists
+ * (D3) before either segment reaches a gh command string. The same
+ * allow-lists gate the slug parsed from the remote URL and the parent
+ * fields taken from the gh response (defense in depth at the second
+ * trust boundary).
+ *
+ * @param owner - Repository owner (user or organization) segment.
+ * @param name - Repository name segment.
+ * @returns True when both segments pass their allow-lists.
+ */
+function isValidGithubRepoSlug(owner: string, name: string): boolean {
+  return (
+    GITHUB_OWNER_PATTERN.test(owner) && GITHUB_REPO_NAME_PATTERN.test(name)
+  )
+}
+
+/**
+ * Parse a validated `owner/name` slug from origin's resolved push URL
+ * (D1-D3).
+ *
+ * The URL is external, potentially credential-bearing input, so
+ * hygiene runs before parsing: surrounding whitespace and newlines are
+ * trimmed, values over 2048 characters or containing control
+ * characters (including null bytes) are unparseable, and any userinfo
+ * component of a scheme URL (`scheme://user:password@host/...`) is
+ * discarded before the host and path are examined — only the host and
+ * path feed the slug, so credentials can never reach the slug, a
+ * command string, a log, or an artifact. Accepted forms (trailing
+ * `.git` or `/` ignored):
+ *
+ * - `git@github.com:owner/name.git` (scp-like SSH)
+ * - `ssh://git@github.com/owner/name.git`
+ * - `https://github.com/owner/name.git`
+ *
+ * Both segments must then pass the D3 allow-lists. Anything else — a
+ * non-GitHub host, a hostile value, a failed validation — returns null
+ * so the caller falls back to gh's no-argument default resolution
+ * (D4).
+ *
+ * @param remoteUrl - Raw output of `git remote get-url --push origin`.
+ * @returns The validated slug, or null when the URL is unparseable.
+ */
+function parseGithubRepoSlug(remoteUrl: string): GithubRepoSlug | null {
+  const url = remoteUrl.trim()
+  if (url.length === 0 || url.length > REMOTE_URL_MAX_LENGTH) {
+    return null
+  }
+  if (REMOTE_URL_CONTROL_PATTERN.test(url)) {
+    return null
+  }
+  // Scheme forms: https://[user:password@]github.com[:port]/owner/name
+  // and ssh://[user:password@]github.com[:port]/owner/name. The
+  // userinfo group matches and is discarded in the same step, before
+  // the host and path are examined (D1).
+  const schemeMatch =
+    /^(?:https|ssh):\/\/(?:[^@/]*@)?github\.com(?::\d+)?\/(.+)$/.exec(url)
+  // scp-like form: [user@]github.com:owner/name — no scheme, no port.
+  const scpMatch = /^(?:[^@/]+@)?github\.com:(.+)$/.exec(url)
+  const rawPath = schemeMatch?.[1] ?? scpMatch?.[1]
+  if (rawPath === undefined) {
+    return null
+  }
+  // Strip a trailing `/` first, then a trailing `.git`, so `name.git/`
+  // reduces to `name`; stripping in the other order would leave
+  // `name.git`, which the name allow-list accepts because dots are
+  // legal in repository names.
+  const cleanedPath = rawPath.replace(/\/$/, "").replace(/\.git$/, "")
+  const pathMatch = /^([^/]+)\/([^/]+)$/.exec(cleanedPath)
+  if (pathMatch === null) {
+    return null
+  }
+  const owner = pathMatch[1]
+  const name = pathMatch[2]
+  if (!isValidGithubRepoSlug(owner, name)) {
+    return null
+  }
+  return { owner, name }
+}
+
+/**
+ * Parse and validate the output of `gh repo view --json isFork,parent`
+ * (D2-D4).
+ *
+ * The JSON is external input feeding PR targeting, so the fields are
+ * narrowed at runtime instead of asserted: the output must be a JSON
+ * object whose `isFork` is a boolean, and when `isFork` is true,
+ * `parent.owner.login` and `parent.name` must be strings passing the
+ * same D3 allow-lists as the local slug. Invalid JSON, a missing or
+ * mistyped `isFork`, or `isFork: true` with a null or malformed
+ * parent returns null and the caller keeps its fail-soft defaults.
+ *
+ * @param output - Trimmed stdout of the gh repo view command.
+ * @returns The derived isFork/forkParent pair, or null on malformed
+ *   output.
+ */
+function parseGhRepoViewOutput(output: string): GhRepoViewResult | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(output)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return null
+  }
+  const root = parsed as Record<string, unknown>
+  if (typeof root.isFork !== "boolean") {
+    return null
+  }
+  if (!root.isFork) {
+    return { isFork: false, forkParent: null }
+  }
+  const parent = root.parent
+  if (typeof parent !== "object" || parent === null) {
+    return null
+  }
+  const parentObj = parent as Record<string, unknown>
+  const parentOwner = parentObj.owner
+  if (typeof parentOwner !== "object" || parentOwner === null) {
+    return null
+  }
+  const login = (parentOwner as Record<string, unknown>).login
+  const name = parentObj.name
+  if (typeof login !== "string" || typeof name !== "string") {
+    return null
+  }
+  if (!isValidGithubRepoSlug(login, name)) {
+    return null
+  }
+  return { isFork: true, forkParent: { owner: login, repo: name } }
+}
+
+// ---------------------------------------------------------------------------
 // 1. uf_finale_startup — Branch safety and working tree context
 // ---------------------------------------------------------------------------
 
@@ -507,37 +680,55 @@ export function createUfFinalePrContextTool(
           // No existing PR or gh not available.
         }
 
-        // Fork detection — uses gh CLI directly.
+        // Fork detection — push-remote-first (fix-finale-fork-detection
+        // design.md D1-D4). isFork answers "is the repository this
+        // branch pushes to a fork?", but gh's no-argument default
+        // resolution prefers an `upstream` remote, so a fork checkout
+        // with upstream answered about the parent and reported
+        // isFork: false (#1583).
         let isFork = false
         let forkParent: { owner: string; repo: string } | null = null
         try {
-          const forkOutput = execSync(
-            "gh repo view --json isFork --jq '.isFork'",
-            { cwd, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] },
-          ).trim()
-          isFork = forkOutput === "true"
-        } catch {
-          // gh not available — assume not a fork.
-        }
-
-        if (isFork) {
+          // D1: resolve origin's effective push URL through the
+          // injected GitExec — the repository `git push origin`
+          // reaches. The raw URL is credential-bearing external input:
+          // it is never written to a log, artifact, or error message,
+          // and a git failure (no origin remote) just yields no slug.
+          let slug: GithubRepoSlug | null = null
           try {
-            const parentJson = execSync(
-              "gh repo view --json parent",
-              { cwd, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] },
-            ).trim()
-            const parsed = JSON.parse(parentJson) as {
-              parent?: { owner?: { login: string }; name: string }
-            }
-            if (parsed.parent) {
-              forkParent = {
-                owner: parsed.parent.owner?.login ?? "",
-                repo: parsed.parent.name,
-              }
-            }
+            const remoteUrl = exec(
+              ["remote", "get-url", "--push", "origin"],
+              cwd,
+            )
+            slug = parseGithubRepoSlug(remoteUrl)
           } catch {
-            // Could not fetch parent info.
+            // No origin remote (or git unavailable) — D4 fallback.
           }
+
+          // D2/D3: exactly one combined gh call per invocation. The
+          // slug passed the D3 allow-lists before this interpolation;
+          // anything else takes the no-argument form with gh's own
+          // default resolution.
+          const repoViewCommand =
+            slug === null
+              ? "gh repo view --json isFork,parent"
+              : `gh repo view ${slug.owner}/${slug.name} --json isFork,parent`
+          const repoJson = execSync(repoViewCommand, {
+            cwd,
+            encoding: "utf-8",
+            stdio: ["pipe", "pipe", "pipe"],
+          }).trim()
+
+          // D4: derive the fields. Malformed output (invalid JSON, a
+          // missing or mistyped isFork, isFork: true with a null or
+          // malformed parent) leaves the fail-soft defaults in place.
+          const repoView = parseGhRepoViewOutput(repoJson)
+          if (repoView !== null) {
+            isFork = repoView.isFork
+            forkParent = repoView.forkParent
+          }
+        } catch {
+          // gh not available or the call failed — assume not a fork.
         }
 
         // PR template sections.

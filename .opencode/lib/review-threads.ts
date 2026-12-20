@@ -78,12 +78,19 @@ export interface BackstopCandidate {
   readonly approvalUrl: string
 }
 
-/** GraphQL query mapping threads to author and comment IDs. */
+/**
+ * GraphQL query mapping threads to author and comment IDs.
+ *
+ * PullRequestReviewThread exposes no `author` field (issue #1575), so the
+ * selection nests `author { login }` inside the comments connection —
+ * schema-valid on PullRequestComment — and the parser takes the thread
+ * owner from the FIRST comment's author.
+ */
 export const REVIEW_THREADS_WITH_AUTHOR_QUERY =
   "query($owner: String!, $name: String!, $number: Int!, $cursor: String) " +
   "{ repository(owner: $owner, name: $name) { pullRequest(number: $number) " +
   "{ reviewThreads(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } " +
-  "nodes { id isResolved author { login } comments(first: 100) { nodes { databaseId } } } } } } }"
+  "nodes { id isResolved comments(first: 100) { nodes { databaseId author { login } } } } } } } }"
 
 /** Simple thread-state query for global count (same shape, author optional). */
 export const REVIEW_THREADS_QUERY =
@@ -213,12 +220,17 @@ function parseThreadPageWithAuthor(output: string): {
   if (!isPlainObject(connection) || !Array.isArray(connection.nodes) || !isPlainObject(connection.pageInfo)) throw malformed()
   const nodes = connection.nodes.map((node: unknown) => {
     if (!isPlainObject(node) || typeof node.id !== "string" || typeof node.isResolved !== "boolean") throw malformed()
-    const author = isPlainObject(node.author) ? node.author : {}
-    const authorLogin = typeof author.login === "string" ? author.login : ""
     const comments = dig(node, ["comments", "nodes"])
     const commentIds = Array.isArray(comments)
       ? comments.map((c: unknown) => (isPlainObject(c) ? c.databaseId : undefined)).filter((id): id is number => typeof id === "number")
       : []
+    // PullRequestReviewThread exposes no `author` field (issue #1575): the
+    // thread owner is the author of the thread's FIRST comment. A missing
+    // author (deleted user) or an empty comment list yields "" — the
+    // ownership check then fails closed and the thread stays open.
+    const firstComment = Array.isArray(comments) ? comments[0] : undefined
+    const author = firstComment !== undefined && isPlainObject(firstComment) && isPlainObject(firstComment.author) ? firstComment.author : {}
+    const authorLogin = typeof author.login === "string" ? author.login : ""
     return { id: node.id, isResolved: node.isResolved, authorLogin, commentIds }
   })
   const hasNextPage = connection.pageInfo.hasNextPage === true

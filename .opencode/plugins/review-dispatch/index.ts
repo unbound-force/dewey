@@ -838,6 +838,21 @@ function dispatchSessionDir(correlationId: string): string {
   return join(tmpdir(), "opencode", `dispatch-${correlationId}`)
 }
 
+/**
+ * Active run-file name for one plan entry. A plan may include the same agent
+ * more than once (risk augmentation adds a second run of an agent already
+ * planned, at sequence 2), so the name carries the entry's sequence: keyed by
+ * agent alone, concurrent same-agent runs overwrote each other and the
+ * finalizer failed closed with "included plan entry <agent>/1 has no run".
+ * Sequence 1 keeps the original run-<agent>.json name so sessions written
+ * before this change stay readable and re-dispatchable; later sequences are
+ * run-<agent>.<sequence>.json. Agent names match divisor-[a-z0-9-], so the
+ * dot cannot be part of an agent name and the two forms never collide.
+ */
+function runFileName(agent: string, sequence: number): string {
+  return sequence === 1 ? `run-${agent}.json` : `run-${agent}.${sequence}.json`
+}
+
 const SEVERITY_RANK: Record<string, number> = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 }
 
 const RunCountsSchema = z
@@ -4089,8 +4104,10 @@ export async function executeDispatchRun(
   const dir = dispatchSessionDir(options.correlationId)
   // Write-temp-then-rename keeps the active run file whole: a mid-write
   // failure can never truncate it, and the .tmp suffix keeps the file
-  // invisible to the run-*.json discovery glob (PR #776, issue #751).
-  const activePath = join(dir, `run-${options.agent}.json`)
+  // invisible to the run-*.json discovery glob (PR #776, issue #751). The
+  // name is per plan entry (runFileName), so two entries for one agent
+  // never share a file.
+  const activePath = join(dir, runFileName(options.agent, options.sequence))
   const tempPath = `${activePath}.${runId}.tmp`
   try {
     await mkdir(dir, { recursive: true })
@@ -8258,7 +8275,7 @@ function createDispatchStatusTool(): ReturnType<typeof tool> {
 
       for (const result of readResults) {
         if (result.run === null) {
-          runSummaries.push({ agent: result.file.replace(/^run-|\.json$/g, ""), status: "unreadable", findings: 0, proposals: 0, usage: null, timeout_effective_ms: null })
+          runSummaries.push({ agent: agentFromRunFileName(result.file), status: "unreadable", findings: 0, proposals: 0, usage: null, timeout_effective_ms: null })
           continue
         }
         runSummaries.push({
@@ -8693,9 +8710,12 @@ interface DiscardOrphanedSubmissionsSummary {
   readonly refused_runs: number
 }
 
-/** Derive the agent name a run file was written for (run-<agent>.json). */
+/**
+ * Derive the agent name a run file was written for: run-<agent>.json or
+ * run-<agent>.<sequence>.json (runFileName).
+ */
 function agentFromRunFileName(fileName: string): string {
-  return fileName.replace(/^run-|\.json$/g, "")
+  return fileName.replace(/^run-/, "").replace(/(\.\d+)?\.json$/, "")
 }
 
 // ── shared recovery-tool scaffolding ──────────────────────────
@@ -9267,30 +9287,32 @@ function createRedispatchFailedRunsTool(deps: DispatchAgentRunDependencies): Ret
       // derive-per-run-timeout): a killed recovery invocation can archive a
       // prior run file to superseded/ and die before persisting its
       // replacement, leaving the plan entry with no active run file — a
-      // stranded archive. Restore the most recent such archive per agent
-      // (mtime) BEFORE loading the session's run files, so the restored run
-      // joins target resolution — addressable as a re-run target according
-      // to its status — and the session stays consolidatable. Archives whose
-      // agent has an active run file are never touched: that active file is
-      // a later replacement and the archive behind it is its retained audit
-      // trail. Best-effort — a missing or unreadable superseded/ directory
-      // restores nothing.
+      // stranded archive. Restore the most recent such archive per plan
+      // entry (mtime) BEFORE loading the session's run files, so the
+      // restored run joins target resolution — addressable as a re-run
+      // target according to its status — and the session stays
+      // consolidatable. Archives whose plan entry has an active run file are
+      // never touched: that active file is a later replacement and the
+      // archive behind it is its retained audit trail. Best-effort — a
+      // missing or unreadable superseded/ directory restores nothing.
       try {
         const archivedNames = await readdir(supersededDir)
         const activeNames = new Set(
           (await readdir(dir)).filter((name) => name.startsWith("run-") && name.endsWith(".json")),
         )
-        // Archives are named run-<agent>-<run_id>.json with a 36-char UUID
+        // Archives are named <active run-file stem>-<run_id>.json — run-<agent>
+        // or run-<agent>.<sequence> (runFileName) — with a 36-char UUID
         // run_id; names without that tail are foreign files, left untouched.
-        const archivesByAgent = new Map<string, { name: string; mtimeMs: number }[]>()
+        // The captured stem names the plan entry's active run file.
+        const archivesByEntry = new Map<string, { name: string; mtimeMs: number }[]>()
         for (const name of archivedNames) {
           const match =
-            /^run-(.+)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$/.exec(name)
+            /^(run-.+)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$/.exec(name)
           if (match === null) {
             continue
           }
-          const agent = match[1]
-          if (activeNames.has(`run-${agent}.json`)) {
+          const activeName = `${match[1]}.json`
+          if (activeNames.has(activeName)) {
             continue
           }
           // Best-effort per archive: a stat failure (file removed
@@ -9302,15 +9324,16 @@ function createRedispatchFailedRunsTool(deps: DispatchAgentRunDependencies): Ret
           } catch {
             continue
           }
-          const group = archivesByAgent.get(agent) ?? []
+          const group = archivesByEntry.get(activeName) ?? []
           group.push({ name, mtimeMs })
-          archivesByAgent.set(agent, group)
+          archivesByEntry.set(activeName, group)
         }
-        for (const [agent, group] of archivesByAgent) {
+        for (const [activeName, group] of archivesByEntry) {
+          const agent = agentFromRunFileName(activeName)
           const mostRecent = group.reduce((a, b) => (b.mtimeMs > a.mtimeMs ? b : a))
           const restore = await restorePriorRunFile(
             join(supersededDir, mostRecent.name),
-            join(dir, `run-${agent}.json`),
+            join(dir, activeName),
           )
           if (restore.restored) {
             restoredAgents.push(agent)
@@ -9323,7 +9346,7 @@ function createRedispatchFailedRunsTool(deps: DispatchAgentRunDependencies): Ret
             // archive itself is preserved in superseded/ and the operator
             // must intervene.
             redispatchWarnings.push(
-              `stranded-archive restore failed for ${agent}: ${errorText(restore.error)}; the prior run remains archived at superseded/${mostRecent.name} and the agent has no active run file (operator intervention required)`,
+              `stranded-archive restore failed for ${agent}: ${errorText(restore.error)}; the prior run remains archived at superseded/${mostRecent.name} and its plan entry has no active run file ${activeName} (operator intervention required)`,
             )
           }
         }
@@ -9509,10 +9532,12 @@ function createRedispatchFailedRunsTool(deps: DispatchAgentRunDependencies): Ret
         // writes the replacement itself, so this is the only ordering that
         // preserves the prior record; the archived name carries the prior
         // run_id so repeated redispatches never overwrite an earlier archive
-        // entry (DR-FR-003). A failed move skips execution for this run —
-        // running anyway would let the replacement overwrite the prior
-        // record with no archive copy.
-        const supersededName = `run-${run.agent}-${run.run_id}.json`
+        // entry (DR-FR-003). The archived name keeps the active file's stem
+        // (run-<agent> or run-<agent>.<sequence>), so stranded-archive
+        // restoration returns it to the plan entry it belongs to. A failed
+        // move skips execution for this run — running anyway would let the
+        // replacement overwrite the prior record with no archive copy.
+        const supersededName = `${file.replace(/\.json$/, "")}-${run.run_id}.json`
         try {
           await mkdir(supersededDir, { recursive: true })
           await rename(join(dir, file), join(supersededDir, supersededName))

@@ -1174,6 +1174,14 @@ function noChecksResult(cwd: string): { output: string } {
 }
 
 /**
+ * Default CI watch for `uf_finale_ci_poll`, in minutes. The
+ * /uf.run-pipeline-plan finale delegation's wall clock and the idle
+ * watcher's tool deferral must both outlast it (issue #1577);
+ * finale-delegation-budget.test.ts pins that relationship.
+ */
+export const CI_POLL_DEFAULT_TIMEOUT_MINUTES = 15
+
+/**
  * Factory for the uf_finale_ci_poll tool.
  *
  * @param exec - Injectable git executor for command execution.
@@ -1191,7 +1199,7 @@ export function createUfFinaleCiPollTool(
     args: {
       prNumber: z.number().describe("PR number to poll CI checks for"),
       timeoutMinutes: z.number().optional().describe(
-        "Timeout in minutes (default: 15)",
+        `Timeout in minutes (default: ${CI_POLL_DEFAULT_TIMEOUT_MINUTES})`,
       ),
     },
     execute: async (args: {
@@ -1211,7 +1219,7 @@ export function createUfFinaleCiPollTool(
         }
       }
 
-      const timeout = (args.timeoutMinutes ?? 15) * 60 * 1000
+      const timeout = (args.timeoutMinutes ?? CI_POLL_DEFAULT_TIMEOUT_MINUTES) * 60 * 1000
       const pollInterval = 30 * 1000
       const startTime = Date.now()
 
@@ -1366,7 +1374,7 @@ export function createUfFinaleCiPollTool(
         return {
           output: JSON.stringify(
             failure(
-              `CI checks did not complete within ${args.timeoutMinutes ?? 15} minutes`,
+              `CI checks did not complete within ${args.timeoutMinutes ?? CI_POLL_DEFAULT_TIMEOUT_MINUTES} minutes`,
               { retryable: true, code: "CI_POLL_TIMEOUT" },
             ),
           ),

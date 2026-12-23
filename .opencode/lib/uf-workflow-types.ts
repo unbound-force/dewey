@@ -626,14 +626,26 @@ export function evaluateSpecReviewGate(
  * APPROVE already carry the verdict, so only the ancestry rule still
  * applies. Approving here is the plain APPROVE of isApprovingSpecVerdict:
  * an APPROVE WITH ADVISORIES latest is escalated (SYNTH-004) and does not
- * complete the applied-fixes outcome.
+ * complete the applied-fixes outcome — unless the caller has established
+ * that a recorded human decision discharged that escalation (uf#1578),
+ * in which case it counts as approving exactly like a plain APPROVE.
+ *
+ * @param record The spec-review gate record, or null.
+ * @param options.escalationDischarged True when the caller verified that a
+ *   recorded human decision covers the latest APPROVE WITH ADVISORIES
+ *   iteration; ignored for every other verdict.
  */
 export function approvalFollowsApplyDecisions(
   record: SpecReviewGateRecord | null,
+  options: { readonly escalationDischarged?: boolean } = {},
 ): boolean {
   if (record === null) return false
   const latest = latestSpecReviewIteration(record)
-  if (latest === null || !isApprovingSpecVerdict(latest.entry.verdict)) return false
+  if (latest === null) return false
+  const approving =
+    isApprovingSpecVerdict(latest.entry.verdict) ||
+    (options.escalationDischarged === true && isEscalatedAdvisorySpecVerdict(latest.entry.verdict))
+  if (!approving) return false
   const set = record.decisions
   if (set === undefined) return false
   // The decision set must target an iteration strictly before the approving

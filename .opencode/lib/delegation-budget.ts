@@ -55,6 +55,17 @@ export const MAX_ANCESTRY_DEPTH = 8
 /** Maximum sessions the activity probe fingerprints per poll. */
 export const MAX_PROBE_SESSIONS = 32
 
+/**
+ * Message windows a probe requests, in order, while catching up on a
+ * session whose latest message changed since the previous sample
+ * (uf#1576). The first request reads only the latest message; a
+ * changed latest widens the window until it reaches the message the
+ * previous sample ended on, the session's whole history, or the last
+ * size here. Between 30 s samples a child appends a handful of
+ * messages, so most samples cost one or two requests.
+ */
+export const PROBE_MESSAGE_WINDOWS: readonly number[] = [1, 4, 16, 64]
+
 /** Window within which observed progress marks a child as active. */
 export const ACTIVE_WINDOW_MS = 120_000
 
@@ -544,6 +555,47 @@ export function isSubstantiveProgress(message: MessageLike | undefined): boolean
   return last.state?.status === "completed"
 }
 
+/**
+ * Whether a marker message is the continuation prompt that closes a
+ * compaction: a part flagged `compaction_continue`, or a user-role
+ * last part whose text classifies as the continuation prompt. The
+ * next marker after it opens a new compaction even with no step in
+ * between, so a host that compacts back to back is still counted
+ * once per compaction (uf#1576).
+ */
+function closesCompaction(message: MessageLike): boolean {
+  const parts = message.parts ?? []
+  if (parts.some((part) => partMetadataFlag(part?.metadata, "compaction_continue"))) {
+    return true
+  }
+  const last = parts[parts.length - 1]
+  return (
+    message.info?.role === "user" &&
+    typeof last?.text === "string" &&
+    classifySyntheticText(last.text) === "continuation-prompt"
+  )
+}
+
+/**
+ * Identities of every completed non-read tool part in a message, not
+ * only its last part: the substantive progress a message carries
+ * whatever moment a probe happens to observe it (uf#1576). A part
+ * without an id is identified by its message id and position.
+ */
+function completedNonReadParts(message: MessageLike): string[] {
+  const ids: string[] = []
+  const parts = message.parts ?? []
+  parts.forEach((part, index) => {
+    if (part?.type !== "tool" || typeof part.tool !== "string" || READ_ONLY_TOOLS.has(part.tool)) {
+      return
+    }
+    if (part.state?.status === "completed") {
+      ids.push(part.id === undefined ? `${String(message.info?.id ?? "")}#${index}` : String(part.id))
+    }
+  })
+  return ids
+}
+
 /** Deterministic order for running parts: by partId, then tool name. */
 function compareRunningTools(a: RunningToolPart, b: RunningToolPart): number {
   if (a.partId !== b.partId) {
@@ -659,19 +711,6 @@ export function idleDeferralExpired(
 }
 
 /**
- * Stable identity of a marker message: message id, part count, and
- * last part id. Deliberately excludes streamed text length so a
- * compaction summary that grows while it generates stays one counted
- * marker, not one per poll; message ids are append-only in practice,
- * so per-session last-key tracking cannot double count an event.
- */
-function markerKey(message: MessageLike): string {
-  const parts = message.parts ?? []
-  const last = parts[parts.length - 1]
-  return `${String(message.info?.id ?? "")}:${parts.length}:${String(last?.id ?? "")}`
-}
-
-/**
  * Fingerprint one session's latest message: message id, completion,
  * error presence, part count, and the last part's id, type, tool
  * status, title, and text/output/metadata length. Streaming grows the
@@ -728,24 +767,33 @@ function isPendingQuestion(message: MessageLike | undefined): boolean {
   return last?.type === "tool" && last.tool === "question" && last.state?.status === "running"
 }
 
-/** One session's latest message as observed during a probe walk. */
+/**
+ * One session as observed during a probe walk: its latest message and
+ * the window of messages read to reach it, oldest first. The window
+ * ends with the latest message and, when the session's latest message
+ * changed since the previous sample, reaches back to the message that
+ * sample ended on (uf#1576), so progress made between samples is seen.
+ */
 interface ProbeObservation {
   readonly id: string
   readonly latest: MessageLike | undefined
+  readonly window: readonly MessageLike[]
 }
 
 /**
- * Per-session probe memory: the last real print, the last observed
- * marker and progress identities, and the session's count of
- * consecutive compactions since its last substantive progress. The
- * count accrues only for counted sessions; a managed descendant's
- * identities still update -- so nothing is counted retroactively
- * once its executor run ends -- but its count never grows.
+ * Per-session probe memory: the last real print, the message the
+ * previous sample ended on (its id and the progress parts already
+ * counted in it), and the
+ * session's count of consecutive compactions since its last
+ * substantive progress. The count accrues only for counted sessions;
+ * a managed descendant's identities still update -- so nothing is
+ * counted retroactively once its executor run ends -- but its count
+ * never grows.
  */
 interface ProbeSessionState {
   lastPrint: string | undefined
-  lastMarkerKey: string | undefined
-  lastProgressKey: string | undefined
+  lastMessageID: string | undefined
+  countedProgressParts: Set<string>
   consecutiveCompactions: number
 }
 
@@ -863,13 +911,86 @@ function isCountedSession(rootID: string, sessionID: string): boolean {
 }
 
 /**
+ * Fold one session's observed message window, oldest first, into its
+ * accounting (uf#1576). Two rules make the count measure compaction
+ * events against the work done between them, whatever moment a probe
+ * samples:
+ *
+ * - One compaction counts once. A compaction spans consecutive marker
+ *   messages (the trigger, the summary, the continuation prompt), so a
+ *   marker counts only when the message before it is not a marker or
+ *   is the continuation prompt that closed the previous compaction. A
+ *   marker whose predecessor went unobserved -- the window could not
+ *   reach the previous sample's message -- counts, failing toward
+ *   detection. Re-observing a message never counts it again, however
+ *   many parts it has grown.
+ * - Progress is any completed non-read tool part in any message of
+ *   the window, counted once per part, not only a completed tool that
+ *   happens to be the latest part at the sampled instant.
+ *
+ * A session that compacts with only reads, text, or failed calls
+ * between compactions still climbs one per compaction.
+ */
+function foldSessionWindow(
+  state: ProbeState,
+  session: ProbeSessionState,
+  counted: boolean,
+  observation: ProbeObservation,
+): void {
+  const window = observation.window
+  const resumeAt =
+    session.lastMessageID === undefined
+      ? -1
+      : window.findIndex((message) => String(message.info?.id ?? "") === session.lastMessageID)
+  // Whether the message before the current one leaves a compaction
+  // open. Unknown (undefined) until the window has shown a message:
+  // the predecessor is known only when the window reaches back to the
+  // message the previous sample ended on.
+  let compactionOpen: boolean | undefined = undefined
+  for (const message of resumeAt === -1 ? window : window.slice(resumeAt)) {
+    const messageID = String(message.info?.id ?? "")
+    const seen = messageID === session.lastMessageID
+    const marker = isCompactionMarker(message)
+    if (!seen) {
+      session.lastMessageID = messageID
+      session.countedProgressParts = new Set()
+    }
+    if (marker) {
+      // Message ids are recorded for every observed session; only the
+      // consecutive count is gated on counted sessions, so a managed
+      // run's last marker is never re-counted after its deadline is
+      // unregistered at run end.
+      if (!seen && compactionOpen !== true) {
+        if (counted) {
+          session.consecutiveCompactions += 1
+        }
+        state.compactionCount += 1
+      }
+    } else {
+      for (const part of completedNonReadParts(message)) {
+        if (!session.countedProgressParts.has(part)) {
+          session.countedProgressParts.add(part)
+          session.consecutiveCompactions = 0
+          state.nonReadProgressCount += 1
+        }
+      }
+    }
+    compactionOpen = marker && !closesCompaction(message)
+  }
+  if (observation.latest !== undefined && !isCompactionMarker(observation.latest)) {
+    session.lastPrint = messageFingerprint(observation.id, observation.latest)
+  }
+}
+
+/**
  * Fold one completed walk's observations into the root's persistent
  * accounting, in walk order (newest session first). Applied only
  * after the walk succeeds so a failed probe advances nothing
- * (DT-FR-002: a failed probe changes no clock). Marker increments
+ * (DT-FR-002: a failed probe changes no clock). Each session's
+ * message window is folded by foldSessionWindow. Compaction increments
  * and substantive resets are identity-gated and scoped per session:
- * re-observing the same marker or the same completed tool is a no-op,
- * a new marker grows only its own session's consecutive run, and
+ * re-observing the same message or the same completed tool is a no-op,
+ * a new compaction grows only its own session's consecutive run, and
  * substantive progress resets only the session that produced it --
  * so a quiet session's stale latest message masks nothing, and
  * parallel read-heavy siblings never sum into one storm signal
@@ -880,7 +1001,7 @@ function isCountedSession(rootID: string, sessionID: string): boolean {
  * (design D2): their markers update the identity gates and the
  * subtree-wide observability totals, but only counted sessions grow
  * a consecutive run, and the probe root is counted unconditionally.
- * Marker keys are recorded for every observed session, managed or
+ * Message ids are recorded for every observed session, managed or
  * not, so a marker first seen while managed is never counted
  * retroactively after that run's deadline is unregistered -- counting
  * depends on management status at first observation, which is
@@ -906,34 +1027,13 @@ function foldProbeObservations(rootID: string, observations: readonly ProbeObser
     if (session === undefined) {
       session = {
         lastPrint: undefined,
-        lastMarkerKey: undefined,
-        lastProgressKey: undefined,
+        lastMessageID: undefined,
+        countedProgressParts: new Set(),
         consecutiveCompactions: 0,
       }
       state.sessions.set(observation.id, session)
     }
-    if (isCompactionMarker(observation.latest)) {
-      const key = markerKey(observation.latest)
-      if (session.lastMarkerKey !== key) {
-        // The key and the observability total are recorded for every
-        // observed session; only the consecutive count is gated on
-        // counted sessions, so a managed run's last marker is never
-        // re-counted after its deadline is unregistered at run end.
-        session.lastMarkerKey = key
-        if (isCountedSession(rootID, observation.id)) {
-          session.consecutiveCompactions += 1
-        }
-        state.compactionCount += 1
-      }
-      continue
-    }
-    const print = messageFingerprint(observation.id, observation.latest)
-    session.lastPrint = print
-    if (isSubstantiveProgress(observation.latest) && session.lastProgressKey !== print) {
-      session.lastProgressKey = print
-      session.consecutiveCompactions = 0
-      state.nonReadProgressCount += 1
-    }
+    foldSessionWindow(state, session, isCountedSession(rootID, observation.id), observation)
   }
   let maxSessionCompactions = 0
   let stormSessionID: string | null = null
@@ -954,6 +1054,41 @@ function foldProbeObservations(rootID: string, observations: readonly ProbeObser
   state.maxSessionCompactionsSinceProgress = maxSessionCompactions
   state.stormSessionID = stormSessionID
   return snapshotCounters(state)
+}
+
+/**
+ * Read a session's messages back to the one the previous sample ended
+ * on (uf#1576), oldest first. Reads the latest message alone when it
+ * is still that message or when the session has no previous sample;
+ * otherwise widens through PROBE_MESSAGE_WINDOWS until the window
+ * holds the previous message, the session's whole history (fewer
+ * messages than requested), or the widest window.
+ *
+ * @returns The window, or null when a request returned no data.
+ */
+async function readMessageWindow(
+  client: Client,
+  id: string,
+  directory: string,
+  signal: AbortSignal,
+  previousMessageID: string | undefined,
+): Promise<MessageLike[] | null> {
+  let window: MessageLike[] = []
+  for (const limit of PROBE_MESSAGE_WINDOWS) {
+    const messages = await client.session.messages({ path: { id }, query: { directory, limit }, signal })
+    if (messages.data === undefined) {
+      return null
+    }
+    window = messages.data as MessageLike[]
+    if (
+      previousMessageID === undefined ||
+      window.length < limit ||
+      window.some((message) => String(message.info?.id ?? "") === previousMessageID)
+    ) {
+      break
+    }
+  }
+  return window
 }
 
 /**
@@ -1008,12 +1143,12 @@ export async function probeSubtreeActivity(
         continue
       }
       seen.add(id)
-      const messages = await client.session.messages({ path: { id }, query: { directory, limit: 1 }, signal })
-      if (messages.data === undefined) {
+      const window = await readMessageWindow(client, id, directory, signal, state?.sessions.get(id)?.lastMessageID)
+      if (window === null) {
         return null
       }
-      const latest = messages.data[messages.data.length - 1] as MessageLike | undefined
-      observations.push({ id, latest })
+      const latest = window[window.length - 1]
+      observations.push({ id, latest, window })
       const contribution = probeContribution(state, id, latest)
       prints.push(contribution.print)
       runningTools.push(...contribution.runningTools)

@@ -135,6 +135,7 @@ import {
   type HumanDecisionEntry,
   type HumanDecisionSource,
   type SpecReviewDecision,
+  type SpecReviewGateRecord,
   type SpecReviewGateStatus,
   type SpecReviewIterationEntry,
 } from "../../lib/uf-workflow-types.js"
@@ -710,6 +711,69 @@ function escalatedAdvisoryHoldMessage(
     "its decision_id as human_decision_ref; the advancement steps implement and " +
     "implement-phase-N reject until the relayed decision is recorded"
   )
+}
+
+/**
+ * Whether the escalated-advisory hold (SYNTH-004) on the latest spec-review
+ * iteration is already discharged by a recorded human decision (uf#1578).
+ *
+ * The human-decision record carries no iteration or correlation field, so
+ * coverage is established through the provenance the checkpoint tool
+ * stamps: an advancement checkpoint that passed the hold merged the
+ * covering `human_decision_ref` into the uf.unleash state data. The
+ * escalation counts as discharged only when ALL hold:
+ *
+ * - the latest iteration's verdict is APPROVE WITH ADVISORIES;
+ * - the state's `data.human_decision_ref` is shape-valid (SYNTH-006) and
+ *   names a decision present in `.uf/progress/<key>/human-decisions.json`;
+ * - that decision was recorded at or after the latest iteration's
+ *   `recorded_at` — a decision recorded before the escalation existed
+ *   answered an earlier iteration, not this one;
+ * - the decision's question does not cite the correlation id of a
+ *   different recorded iteration.
+ *
+ * Every read failure, unparseable timestamp, or missing link fails closed
+ * (not discharged), so the hold keeps relaying exactly as before.
+ *
+ * @param cwd Project root holding `.uf/progress/`.
+ * @param key Sanitized state key.
+ * @param record The healed spec-review gate record, or null.
+ * @returns True when a recorded human decision covers the latest
+ *   escalated-advisory iteration.
+ */
+export function escalatedAdvisoryDischarged(
+  cwd: string,
+  key: string,
+  record: SpecReviewGateRecord | null,
+): boolean {
+  if (record === null) return false
+  const latest = latestSpecReviewIteration(record)
+  if (latest === null || !isEscalatedAdvisorySpecVerdict(latest.entry.verdict)) return false
+  let ref: unknown
+  let recorded: readonly HumanDecisionEntry[]
+  try {
+    const state = readState(cwd, key, SPEC_REVIEW_STATE_COMMAND)
+    ref = state?.data?.human_decision_ref
+    if (typeof ref !== "string" || !isHumanDecisionRefWithinShape(ref)) return false
+    recorded = readHumanDecisionRecord(cwd, key)
+  } catch {
+    return false
+  }
+  const decision = recorded.find((entry) => entry.decision_id === ref)
+  if (decision === undefined) return false
+  const decidedAt = Date.parse(decision.recorded_at)
+  const escalatedAt = Date.parse(latest.entry.recorded_at)
+  if (Number.isNaN(decidedAt) || Number.isNaN(escalatedAt) || decidedAt < escalatedAt) {
+    return false
+  }
+  for (const [iteration, entry] of Object.entries(record.iterations)) {
+    if (Number(iteration) === latest.iteration) continue
+    const other = entry.correlation_id
+    if (other !== "" && other !== latest.entry.correlation_id && decision.question.includes(other)) {
+      return false
+    }
+  }
+  return true
 }
 
 /** Factory for the checkpoint tool (FR-001). */
@@ -1441,7 +1505,8 @@ export interface RelaySpecReviewGateData {
   /**
    * True only while the human's gate decision is pending presentation: the
    * latest recorded iteration is REQUEST CHANGES with undecided findings,
-   * or a pause decision holds it. A decided gate (including apply decisions
+   * or a pause decision holds it, or the latest is APPROVE WITH ADVISORIES
+   * with no recorded human decision covering it (uf#1578). A decided gate (including apply decisions
    * awaiting the next iteration), an approved gate, or no spec-review
    * record reports false.
    */
@@ -1602,7 +1667,9 @@ export function createRelaySpecReviewGateTool(
       "(.uf/artifacts/dispatch/<correlation>.json) and computes the pause state — " +
       "an undecided non-APPROVE spec-review iteration, a pause decision, or an " +
       "escalated-advisory latest iteration (APPROVE WITH ADVISORIES, persisted " +
-      "canonical decision ESCALATED — SYNTH-004 relays it like REQUEST CHANGES) " +
+      "canonical decision ESCALATED — SYNTH-004 relays it like REQUEST CHANGES, " +
+      "unless the state's human_decision_ref names a decision recorded after " +
+      "that iteration, which discharges it) " +
       "returns {gate_paused: true, relay} with the deterministic artifact-sourced " +
       "finding list (severity, description, file:line, correlation id); a decided " +
       "gate, a plain-APPROVE gate, or no spec-review record returns " +
@@ -1659,7 +1726,12 @@ export function createRelaySpecReviewGateTool(
         // purposes. The HARDEN-002 gate status evaluates it open because
         // the per-finding machinery does not adjudicate advisories; the
         // widened relay predicate checks the verdict itself.
-        const escalatedAdvisory = isEscalatedAdvisorySpecVerdict(latest.entry.verdict)
+        // uf#1578: an escalation a recorded human decision already covers
+        // (escalatedAdvisoryDischarged) is not relayed again — re-asking
+        // the human about advisories they accepted is the bug.
+        const escalatedAdvisory =
+          isEscalatedAdvisorySpecVerdict(latest.entry.verdict) &&
+          !escalatedAdvisoryDischarged(cwd, key, record)
         const holdingStatus: SpecReviewRelayInput["status"] | null =
           status.kind === "missing_decisions" || status.kind === "paused"
             ? status
@@ -7050,12 +7122,16 @@ export function createUnleashDetectResumeTool(
             // open: the artifact-authoritative path (D4). HARDEN-006: when
             // the approving iteration was reached through applied fixes,
             // the spec-artifact dirt those fixes caused must not re-fail
-            // the probe — only the ancestry rule still applies.
+            // the probe — only the ancestry rule still applies. uf#1578:
+            // an APPROVE WITH ADVISORIES latest whose escalation a
+            // recorded human decision covers counts as approving here,
+            // exactly like a plain APPROVE.
             const specArtifact = mostRecentArtifact(artifacts, "specs", branch)
             if (specArtifact !== null && isApprovingVerdict(specArtifact.verdict)) {
+              const escalationDischarged = escalatedAdvisoryDischarged(cwd, key, gateRecord)
               specReviewDone =
                 isAncestorOrEqual(exec, cwd, specArtifact.headSha, headSha) &&
-                (approvalFollowsApplyDecisions(gateRecord) ||
+                (approvalFollowsApplyDecisions(gateRecord, { escalationDischarged }) ||
                   !specArtifactsDirty(exec, cwd, featureDir))
             }
           }

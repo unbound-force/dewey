@@ -105,6 +105,7 @@ import {
   type ReviewerManifest,
   type YamlParser,
 } from "../../lib/reviewer-manifest.js"
+import { normalizeDisabledSpec } from "../../lib/review-matrix-disabled.js"
 import {
   appendSpecReviewIterationToState,
   readSpecReviewGateRecord,
@@ -251,6 +252,25 @@ const RunsSchema = z
   })
   .strict()
 
+// specs/038 FR-001: the matrix `disabled` key is either a flat agent
+// array suppressing every listed agent in all four dispatch modes, or a
+// per-mode map suppressing only the modes that list the agent. The shapes
+// are type-disjoint (array vs object), mirroring the v3 JSON schema's
+// disabledSpec oneOf. Normalization of the validated value lives in the
+// shared twin lib/review-matrix-disabled.ts (normalizeDisabledSpec); the
+// schema here only enforces the shape.
+const DisabledSpecSchema = z.union([
+  AgentArraySchema,
+  z
+    .object({
+      code: AgentArraySchema.optional(),
+      spec: AgentArraySchema.optional(),
+      triage: AgentArraySchema.optional(),
+      feedback: AgentArraySchema.optional(),
+    })
+    .strict(),
+])
+
 const RiskAugmentationSchema = z
   .object({
     enabled: z.boolean(),
@@ -301,6 +321,7 @@ const ReviewMatrixSchema = z
     always: AgentProfileMapSchema.optional(),
     advisor: ModeAgentMapSchema.optional(),
     runs: RunsSchema.optional(),
+    disabled: DisabledSpecSchema.optional(),
     risk_augmentation: RiskAugmentationSchema.optional(),
     limits: LimitsSchema.optional(),
   })
@@ -1273,6 +1294,12 @@ export interface DispatchPlan {
   readonly limits: Limits
   readonly entries: readonly PlanEntry[]
   readonly omissions: readonly PlanOmission[]
+  /**
+   * Skip-entry counts keyed by reason_code, keys sorted for
+   * byte-stability. The summary keeps disabled and other skips
+   * observable (specs/038 FR-015) in normal and full mode alike.
+   */
+  readonly skip_counts: Readonly<Record<string, number>>
   readonly limit_state: LimitState | null
   readonly advisories: readonly PlanAdvisory[]
   readonly errors: readonly string[]
@@ -1610,6 +1637,57 @@ function sourceFor(matrix: ReviewMatrix, mode: MatrixMode, agent: string): Sourc
   return "host"
 }
 
+/**
+ * Membership predicate (design D1, RD-FR-067): the review matrix is the
+ * source of truth for reviewer scheduling — an agent is listed for a mode
+ * when it appears in `advisor[mode]` or has a `runs[mode]` entry. Fails
+ * closed: absent, null, empty, or wrong-type `advisor`/`runs` containers
+ * and mode entries evaluate as not listed instead of throwing, defending
+ * the planner when schema validation is bypassed; validation remains the
+ * primary rejection path. Mode-specific by design: removal from
+ * `advisor[code]` leaves `spec`/`triage`/`feedback` untouched.
+ *
+ * @param matrix Parsed review matrix; possibly malformed when validation was bypassed.
+ * @param mode Matrix mode being dispatched.
+ * @param agent Reviewer agent name.
+ * @returns true when the matrix lists the agent for the mode, false otherwise.
+ */
+export function isListedInMatrix(matrix: ReviewMatrix, mode: MatrixMode, agent: string): boolean {
+  // Widened to unknown on purpose: when schema validation is bypassed the
+  // runtime shape is untrusted, so guards (not the declared schema type)
+  // decide. Optional chaining absorbs null and non-object `advisor`/`runs`
+  // containers; the type checks reject wrong-type mode entries
+  // (`advisor[mode]` not an array, `runs[mode]` not an object).
+  const advisorList: unknown = matrix.advisor?.[mode]
+  if (Array.isArray(advisorList) && advisorList.includes(agent)) {
+    return true
+  }
+  const modeRuns: unknown = matrix.runs?.[mode]
+  if (modeRuns === null || typeof modeRuns !== "object" || Array.isArray(modeRuns)) {
+    return false
+  }
+  return (modeRuns as Record<string, unknown>)[agent] !== undefined
+}
+
+/** All schedulable matrix modes; advisor and runs maps are schema-closed to these. */
+const MATRIX_MODES: readonly MatrixMode[] = ["code", "spec", "triage", "feedback"]
+
+/**
+ * Cross-mode membership (design D4, RD-FR-069): true when the matrix lists
+ * the agent for at least one mode. The stale-entry advisory fires only for
+ * manifest entries the matrix still expects — an agent listed nowhere is
+ * intentionally disabled by matrix policy, not stale, so it draws no
+ * advisory. Delegates to isListedInMatrix per mode to inherit its
+ * fail-closed semantics against bypassed or malformed containers.
+ *
+ * @param matrix Parsed review matrix; possibly malformed when validation was bypassed.
+ * @param agent Reviewer agent name.
+ * @returns true when the agent is listed for any matrix mode, false otherwise.
+ */
+function isListedInAnyMatrixMode(matrix: ReviewMatrix, agent: string): boolean {
+  return MATRIX_MODES.some((mode) => isListedInMatrix(matrix, mode, agent))
+}
+
 function relevance(
   reviewer: Reviewer,
   profile: ChangeProfile,
@@ -1627,9 +1705,10 @@ function relevance(
   if (full) {
     return { include: true, code: "full-panel", reason: "full panel includes each review-capable persona" }
   }
-  if (reviewer.agent === "divisor-adversary" || reviewer.agent === "divisor-guard") {
-    return { include: true, code: "always-required", reason: "required baseline reviewer" }
-  }
+  // Design D3 (RD-FR-067): baseline reviewers (divisor-adversary,
+  // divisor-guard) carry no hard-coded inclusion exemption — they flow to
+  // the scope-match check below with their canonical scopes, gated by
+  // matrix membership in Pass 1.
   if (reviewer.agent === "divisor-curator") {
     return profile.categories.includes("documentation") || profile.user_facing
       ? { include: true, code: "curator-relevant", reason: "documentation or user-facing change" }
@@ -1866,6 +1945,7 @@ function failedPlan(
     limits: { ...DEFAULT_LIMITS },
     entries: [],
     omissions: [],
+    skip_counts: {},
     limit_state: null,
     advisories: [],
     errors: [...errors].sort(),
@@ -2034,13 +2114,27 @@ async function loadPolicies(dependencies: PlannerDependencies): Promise<{
   }
 }
 
-/** Priority bucket for tier-cap agent selection. Lower index = higher priority. */
-const TIER_CAP_PRIORITY: readonly string[] = ["always-required", "scope-match", "curator-relevant"]
+/**
+ * Baseline reviewer set (design D3, RD-FR-067; modified tier-agent-cap
+ * FR-001): the agents the tier-cap floor and top priority bucket key off.
+ * Set membership — not a reason code — decides both, because the
+ * baselines enter the included set through the normal scope-match path.
+ */
+const BASELINE_REVIEWERS: ReadonlySet<string> = new Set(["divisor-adversary", "divisor-guard"])
+
+/**
+ * Priority buckets for tier-cap agent selection. Lower index = higher
+ * priority. The "baseline" bucket is populated by BASELINE_REVIEWERS
+ * membership, not reason code, so a matrix-scheduled baseline reviewer
+ * is retained ahead of alphabetical scope-matches.
+ */
+const TIER_CAP_PRIORITY: readonly string[] = ["baseline", "scope-match", "curator-relevant"]
 
 /**
  * Applies a tier-based agent count cap to the set of included agents.
  * Agents beyond the cap receive skip entries with reason_code "tier-cap".
- * Priority order: always-required > scope-match (alphabetical) > curator-relevant.
+ * Priority order: baseline (matrix-scheduled baseline reviewers,
+ * alphabetical) > scope-match (alphabetical) > curator-relevant.
  * Returns the set of agents to keep and the skip entries for excluded agents.
  */
 function applyTierCap(
@@ -2048,10 +2142,16 @@ function applyTierCap(
   tier: Tier,
   cap: number,
 ): { readonly keep: ReadonlySet<string>; readonly skipped: readonly PlanEntry[] } {
-  // Floor enforcement: clamp cap to max(cap, always_required_count)
-  // so that always-required agents are never dropped by the tier cap.
-  const alwaysRequiredCount = [...includedAgents.values()].filter((code) => code === "always-required").length
-  const effectiveCap = Math.max(cap, alwaysRequiredCount)
+  // Floor enforcement (design D3, modified tier-agent-cap FR-001): clamp
+  // cap to max(cap, baseline_scheduled_count) so matrix-scheduled baseline
+  // reviewers are never dropped by the tier cap. baseline_scheduled_count
+  // is the number of baseline-set agents in the included set — they passed
+  // the membership gate and relevance() for the dispatched mode — and is
+  // zero whenever no baseline made it in: the operator removed them from
+  // the matrix for the mode, or the change's categories scope-missed
+  // their canonical scopes.
+  const baselineScheduledCount = [...includedAgents.keys()].filter((agent) => BASELINE_REVIEWERS.has(agent)).length
+  const effectiveCap = Math.max(cap, baselineScheduledCount)
 
   if (includedAgents.size <= effectiveCap) {
     return { keep: new Set(includedAgents.keys()), skipped: [] }
@@ -2065,7 +2165,14 @@ function applyTierCap(
   buckets.set("other", [])
 
   for (const [agent, reasonCode] of includedAgents) {
-    const bucket = TIER_CAP_PRIORITY.includes(reasonCode) ? reasonCode : "other"
+    // Baseline bucket keys off baseline-set membership, not reason code:
+    // baselines enter through the normal scope-match path, so their
+    // reason code carries no baseline signal.
+    const bucket = BASELINE_REVIEWERS.has(agent)
+      ? "baseline"
+      : TIER_CAP_PRIORITY.includes(reasonCode)
+        ? reasonCode
+        : "other"
     buckets.get(bucket)!.push(agent)
   }
 
@@ -2118,6 +2225,13 @@ function buildPlan(
 ): DispatchPlan {
   const mode = matrixMode(input.mode)
   const limits = limitsFor(matrix)
+  // specs/038: disabled-set normalization is owned by the shared twin
+  // (lib/review-matrix-disabled.ts, normalizeDisabledSpec); the planner
+  // only queries the normalized set. The schema already validated the
+  // shape, and the empty shapes (absent key, empty list, empty per-mode
+  // map) normalize to the empty set that suppresses nothing (FR-021
+  // intent, data-model "Disabled Entry").
+  const disabled = normalizeDisabledSpec(matrix.disabled)
   // Risk augmentation follows the matrix unless suppressed with augment: false (#1561).
   const augment = input.augment ?? matrix.risk_augmentation?.enabled === true
   const byAgent = new Map(manifest.reviewers.map((reviewer) => [reviewer.agent, reviewer]))
@@ -2133,6 +2247,54 @@ function buildPlan(
   // Pass 1: Evaluate relevance for all agents.
   const relevanceIncluded = new Map<string, string>() // agent → reason_code
   for (const agent of [...input.discovered_agents].sort()) {
+    // Disabled gate (specs/038 FR-003/FR-004): the matrix `disabled` key
+    // suppresses an (agent, mode) pair ahead of every other scheduling
+    // decision — membership, relevance, tier caps, advisor/always profile
+    // resolution, full-mode enumeration, and explicit `runs` overrides —
+    // so neither full mode nor an explicit run can re-enable a disabled
+    // reviewer, and the disabled reason wins over not-in-matrix when
+    // both apply. The skip stays visible in the plan output and is
+    // counted by the skip_counts summary (FR-015).
+    if (disabled.isDisabledForMode(agent, mode)) {
+      entries.push({
+        agent,
+        decision: "skip",
+        reason_code: "disabled",
+        reason: `${agent} is disabled for ${mode} in the review matrix`,
+        source: "host",
+        sequence: 1,
+        read_only: true,
+        tier: null,
+        model: null,
+        variant: null,
+        validation_errors: [],
+      })
+      continue
+    }
+    // Membership gate (design D2, RD-FR-067/068): the review matrix is the
+    // source of truth for scheduling — an agent the matrix does not list
+    // for the dispatched mode never reaches the manifest lookup or
+    // relevance(), in normal and full mode alike (full enumerates within
+    // the matrix-defined set). Extra divisor-* agents absent from the
+    // matrix skip here instead of failing the plan on the
+    // missing-manifest-entry path below; the tier-cap skip idiom supplies
+    // the entry shape.
+    if (!isListedInMatrix(matrix, mode, agent)) {
+      entries.push({
+        agent,
+        decision: "skip",
+        reason_code: "not-in-matrix",
+        reason: `${agent} is not listed for ${mode} in the review matrix`,
+        source: "host",
+        sequence: 1,
+        read_only: true,
+        tier: null,
+        model: null,
+        variant: null,
+        validation_errors: [],
+      })
+      continue
+    }
     const reviewer = byAgent.get(agent)
     if (reviewer === undefined) {
       errors.push(
@@ -2250,13 +2412,21 @@ function buildPlan(
   const advisories: PlanAdvisory[] = []
   const discoveredAgents = new Set(input.discovered_agents)
   for (const manifestReviewer of manifest.reviewers) {
-    if (!discoveredAgents.has(manifestReviewer.agent)) {
+    // D4 (RD-FR-069): only a matrix-listed reviewer missing from discovery is
+    // stale — an agent the matrix lists nowhere is intentionally disabled, so
+    // no advisory fires for it. The remediation targets the agent file or the
+    // matrix entries, never the manifest entry (manifest = registry,
+    // matrix = scheduling policy).
+    if (
+      !discoveredAgents.has(manifestReviewer.agent) &&
+      isListedInAnyMatrixMode(matrix, manifestReviewer.agent)
+    ) {
       advisories.push({
         severity: "LOW",
         description:
           `manifest reviewer ${manifestReviewer.agent} was not among the discovered agents ` +
-          `(stale ${MANIFEST_PATH} entry); it will not be scheduled. ` +
-          `Remove the entry or restore its agent file.`,
+          `and is listed in the review matrix for at least one mode; it will not be scheduled. ` +
+          `Restore its agent file or remove its matrix entries.`,
       })
     }
   }
@@ -2291,6 +2461,20 @@ function buildPlan(
     })
   }
 
+  // FR-015: the dispatch summary counts every skip entry by reason_code,
+  // so disabled and other suppression reasons stay observable in normal
+  // and full mode alike; sorted keys keep the plan byte-stable.
+  const skipCounts: Record<string, number> = {}
+  for (const entry of entries) {
+    if (entry.decision === "skip") {
+      skipCounts[entry.reason_code] = (skipCounts[entry.reason_code] ?? 0) + 1
+    }
+  }
+  const sortedSkipCounts: Record<string, number> = {}
+  for (const reasonCode of Object.keys(skipCounts).sort()) {
+    sortedSkipCounts[reasonCode] = skipCounts[reasonCode]
+  }
+
   const orderedErrors = [...new Set(errors)].sort()
   const status = orderedErrors.length === 0 ? "ready" : "inconclusive"
   return {
@@ -2305,6 +2489,7 @@ function buildPlan(
     limits,
     entries,
     omissions,
+    skip_counts: sortedSkipCounts,
     limit_state: limitState,
     advisories,
     errors: orderedErrors,

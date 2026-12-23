@@ -34,10 +34,12 @@ delegations:
 2. **Delegation 2** (`/uf.finale`): delegated with
    `command_path: ".opencode/commands/uf.finale.md"` and
    a prompt carrying the work item's context, only after
-   the demo completes. The child session drives staging
-   and commit preparation, then hands off at its
-   commit-approval gate; the human completes the finale
-   interactively.
+   the demo completes. In attended runs, the child
+   session drives staging and commit preparation, then
+   hands off at its commit-approval gate; the human
+   completes the finale interactively. In unattended
+   runs (question gates answered automatically), the
+   child completes the finale itself.
 
 `/uf.unleash` paused exits are recognized, relayed
 verbatim, and block the work item. After every
@@ -190,25 +192,27 @@ parented child sessions:
    gate, check for changes and stage, commit message,
    sync with the base branch, push, create or find the
    PR, watch CI checks, return to `main`, and summary.
-   Expected outcome: a designed handoff at the
-   commit-approval gate — the child drives staging and
-   commit preparation, then wedges at its
-   commit-approval question gate (question prompts do
-   not surface from a parented child; see Direct Human
-   Gate Surfacing). The human completes `/uf.finale`
-   interactively on the feature branch from the child's
-   checkpoints. The orchestrator then verifies the
+   Expected outcome, interactive: the child wedges at
+   its commit-approval question gate (question prompts
+   do not surface from a parented child; see Direct
+   Human Gate Surfacing) and the human completes
+   `/uf.finale` on the feature branch from the child's
+   checkpoints. Expected outcome, unattended (question
+   gates answered automatically): the child commits,
+   pushes, opens the PR, watches CI, and returns to
+   `main` itself. The orchestrator then verifies the
    outcome on disk: a PR URL; the PR stays open for
    human review; `Closes #N` threads via
    `originating_issue` in `.openspec.yaml`; the tree
-   returns to `main`. Set `timeout: 600000` (10 minutes)
-   and `idle_timeout: 300000` (5 minutes): the child's
-   work before the commit-approval gate is bounded
-   (branch gate, staging, commit message prep), and the
-   wedge at that gate is the designed handoff — the idle
-   timeout ends the wait at the gate with
-   `timeout.pending_question: true`, and the wall clock
-   bounds the rest before gate-timeout recovery engages.
+   returns to `main`. Set `timeout: 1500000` (25 minutes)
+   and `idle_timeout: 300000` (5 minutes): the wall
+   clock covers finale's CI watch (`uf_finale_ci_poll`
+   waits up to 15 minutes, issue #1577) plus 10 minutes
+   for the steps around it, so an unattended finale
+   returns to `main` before the clock fires. The idle
+   timeout still ends the wait at the commit-approval
+   gate with `timeout.pending_question: true`, and idle
+   defers while the CI poll runs (DT-FR-014).
    Omit
    `task_classification`, `checkpoint_step`, and
    `expected_artifact` as above.
@@ -271,8 +275,10 @@ surface to the human: the child returns its exit text
 and the orchestrator relays it verbatim (Unleash
 Paused-Exit Handling below). Question-tool prompts
 inside a delegated child do NOT surface — the parented
-child session cannot carry them to the human, and the
-delegation wedges at the gate until its timeout. The
+child session cannot carry them to the human. In
+attended runs the delegation wedges at the gate until
+its timeout; in unattended runs question gates are
+answered automatically and the child proceeds. The
 orchestrator MUST NOT relay gates via structured values,
 MUST NOT resume children via `task_id`, and MUST NOT
 instruct children to avoid the question tool.
@@ -350,8 +356,10 @@ enforcement-code recovery on `missing_human_decision`,
 `undeclared_step`, or `escalated_advisory_unrelayed`.
 All other
 human interaction happens inside the delegated commands'
-own gate protocols — surfaced to the orchestrator as
-paused exits or timeouts, not as live questions.
+own gate protocols — in attended runs, surfaced to the
+orchestrator as paused exits or timeouts, not as live
+questions; in unattended runs, question gates are
+answered automatically.
 
 ### Unleash Paused-Exit Handling
 

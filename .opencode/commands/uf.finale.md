@@ -305,6 +305,17 @@ what likely went wrong. Use **question tool**:
 **`"no-checks-no-workflows"`**: Report "No CI workflows
 configured" and proceed to step 8.
 
+**CI watch timeout** (`retryable: true`, code
+`CI_POLL_TIMEOUT`): CI is still running. Report the PR URL
+and that checks were still pending, and proceed to step 8
+with the checks-pending flag; never leave the checkout on
+the feature branch to keep waiting.
+
+**Other CI poll failure** (code `GH_CLI_ERROR`,
+`INVALID_PR_NUMBER`, `PR_NOT_FOUND`, or `CI_POLL_ERROR`):
+check state is unknown, not pending. Stop with context and
+options (Guardrails).
+
 #### 7b. Conflict Recovery
 
 Determine target remote (upstream if fork, else origin)
@@ -380,6 +391,10 @@ Next: gh pr merge --rebase --delete-branch
 
 If CI skipped (Option 4): `**Checks:** CI checks did
 not run due to merge conflict`.
+
+If checks were pending (`CI_POLL_TIMEOUT`):
+`**Checks:** still running when the CI watch ended` and
+`Next: gh pr checks <N>, then merge once they pass`.
 
 **Checkpoint**: `step: "summary"`. Call `clear_progress`
 with `command: "uf.finale"`.

@@ -7,7 +7,7 @@ permission:
   bash: deny
   webfetch: deny
 ---
-<!-- scaffolded by uf v0.17.0 -->
+<!-- scaffolded by uf vdev -->
 
 # Role: The Operator
 

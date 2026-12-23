@@ -55,15 +55,18 @@ with stable agent-name and run-sequence ordering. Every entry records:
 - nullable tier, model, and variant; and
 - validation errors.
 
-Explicit arrays replace advisor-generated runs. Agents absent from both
-explicit and advisor configuration receive one host-model run. Profile and
+Explicit arrays replace advisor-generated runs. Agents not listed for
+the dispatched mode in the review matrix plan as a `not-in-matrix` skip
+entry; no host-model fallback run exists. Profile and
 run variants are already resolved in the plan. Duplicate model/variant
 pairs are omitted with provenance. Risk augmentation follows the matrix's
 `risk_augmentation` block: it adds one adjacent-tier run for a listed agent
 whose change qualifies, unless the caller passes `augment: false`.
 
 Content-capability personas never receive assessment runs. Adversary and
-Guard remain baseline reviewers. Other review personas require their
+Guard are included only when matrix-listed for the mode and
+scope-matched; the tier-cap floor is `baseline_scheduled_count`. Other
+review personas require their
 manifest scope to intersect the deterministic change categories. Curator
 runs only for documentation or user-facing changes and may receive at most
 one assessment run. Every child prompt MUST forbid issue creation; this is
@@ -73,8 +76,9 @@ gate.
 
 ## Full Panel
 
-When `full` is true, the planner includes each discovered review-capable
-persona exactly once at the standard profile. It excludes content personas
+When `full` is true, the planner includes every matrix-listed reviewer
+for the mode exactly once at the standard profile. It excludes content
+personas
 and disables pruning, explicit fan-out, overrides, and risk augmentation.
 It never truncates the panel. If configured persona or total-run limits
 cannot hold the complete panel, the result is `INCONCLUSIVE` and records
@@ -84,7 +88,8 @@ the required and configured counts.
 
 Proceed to execution only when `status` is `ready`, `workflow_result` is
 null, and `errors` is empty. Any malformed matrix, malformed reviewer
-manifest, unknown discovered agent, invalid explicit run, Curator run-limit
+manifest, matrix-listed agent missing from the reviewer manifest,
+invalid explicit run, Curator run-limit
 violation, or configured/absolute limit failure returns `INCONCLUSIVE`
 before child dispatch.
 

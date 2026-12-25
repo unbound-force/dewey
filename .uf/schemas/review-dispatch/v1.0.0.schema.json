@@ -147,7 +147,7 @@
       "type": "string",
       "minLength": 3,
       "maxLength": 256,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._@-]*(?:/[A-Za-z0-9][A-Za-z0-9._@-]*)*$"
     },
     "variant": {
       "type": "string",
@@ -539,7 +539,7 @@
           "type": ["string", "null"],
           "minLength": 1,
           "maxLength": 256,
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$"
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._@/-]*$"
         },
         "variant": {
           "oneOf": [
@@ -635,12 +635,28 @@
             }
           },
           "else": {
-            "properties": {
-              "requested_model": { "$ref": "#/$defs/model" },
-              "provider": { "type": "string" },
-              "model_id": { "type": "string" },
-              "resolved_parent_model": { "type": "null" },
-              "resolved_parent_variant": { "type": "null" }
+            "if": {
+              "required": ["source", "requested_model"],
+              "properties": {
+                "source": { "const": "advisor" },
+                "requested_model": { "type": "null" }
+              }
+            },
+            "then": {
+              "properties": {
+                "provider": { "type": "null" },
+                "model_id": { "type": "null" },
+                "variant": { "type": "null" }
+              }
+            },
+            "else": {
+              "properties": {
+                "requested_model": { "$ref": "#/$defs/model" },
+                "provider": { "type": "string" },
+                "model_id": { "type": "string" },
+                "resolved_parent_model": { "type": "null" },
+                "resolved_parent_variant": { "type": "null" }
+              }
             }
           }
         },

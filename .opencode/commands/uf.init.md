@@ -2,8 +2,8 @@
 description: >
   Apply Unbound Force project customizations to third-party tool
   files (OpenSpec skills and commands). Uses LLM reasoning to find
-  correct insertion points. Run after uf init, uf setup, or
-  updating the OpenSpec CLI.
+  correct insertion points. uf init runs this itself when the
+  files need it, so prefer uf init over running it by hand.
 ---
 <!-- scaffolded by uf vdev -->
 
@@ -17,9 +17,10 @@ uses LLM reasoning to read target files, understand their
 structure, and intelligently insert customizations at the correct
 locations.
 
-**When to run**: After `uf init` (terminal), after `uf setup`,
-or after updating the OpenSpec CLI (`npm update`). Safe to re-run
--- idempotent.
+**When to run**: `uf init` (terminal) runs this command itself when
+the files need it, and records the result in `.uf/init.lock.json`.
+Prefer that: files changed by running this command by hand show up
+as edited in `uf doctor`. Safe to re-run -- idempotent.
 
 ## User Input
 
@@ -34,6 +35,19 @@ $ARGUMENTS
 **Argument handling**: Check the User Input block above; this command takes no PR or issue number. If the block contains text it is ignored — proceed to the steps below. An empty block is the expected case.
 
 ## Instructions
+
+### Editing Rules
+
+`uf init` runs this command headless on freshly generated files and
+rejects the result when a rule below is broken:
+
+- Only insert text. Do not reword, reorder, remove or renumber
+  existing lines, and do not change frontmatter.
+- Copy the blocks below word for word.
+- Change only the files named in these steps.
+- Do not ask questions. When a shell command is not permitted, use
+  the file tools instead, and skip steps that only apply to
+  directories that do not exist.
 
 <protect>
 
@@ -1143,9 +1157,8 @@ Principle II — Composability First).
 
 ### When to Re-run
 
-Re-run `/uf.init` after:
-- Running `uf init` or `uf setup` (new tool versions
-  may reset third-party files)
+Run `uf init` in the terminal, which runs `/uf.init` when
+needed, after:
 - Updating the OpenSpec CLI (`npm update`)
 - Upgrading the `uf` binary (`brew upgrade unbound-force`,
    or on Fedora/RHEL: `sudo dnf upgrade unbound-force`

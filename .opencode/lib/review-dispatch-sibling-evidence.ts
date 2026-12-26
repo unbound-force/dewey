@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdir, readFile, realpath, stat } from "node:fs/promises"
-import { dirname, isAbsolute, relative, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import process from "node:process"
 
 import { tool } from "@opencode-ai/plugin"
@@ -84,6 +84,17 @@ function normalizeGitHubRepositoryURL(value: string): string {
     throw new Error("must identify one GitHub owner and repository")
   }
   return `https://github.com/${segments[0]}/${segments[1]}`
+}
+
+/**
+ * Normalizes the origin URL git reports for a candidate. `git remote get-url`
+ * applies `url.<base>.insteadOf`, so a clone of the declared HTTPS URL can
+ * report one of GitHub's SSH forms. Those name the same repository on the same
+ * host; every other form keeps the declaration rules and is rejected.
+ */
+function normalizeGitHubOriginURL(value: string): string {
+  const ssh = /^(?:git@github\.com:|ssh:\/\/git@github\.com(?::22)?\/)(.+)$/i.exec(value)
+  return normalizeGitHubRepositoryURL(ssh === null ? value : `https://github.com/${ssh[1]}`)
 }
 
 const GitHubRepositoryURLSchema = z
@@ -307,6 +318,34 @@ function isPathWithin(root: string, candidate: string): boolean {
   return difference === "" || (!difference.startsWith(parentPrefix) && difference !== ".." && !isAbsolute(difference))
 }
 
+/** Canonical project root plus every root a target-root-relative path may resolve into. */
+interface ProjectRoots {
+  readonly project: string
+  readonly allowed: readonly string[]
+}
+
+/**
+ * Resolves the roots that may contain clones and caches: the project root and,
+ * when it exists, the checkout's own overlay root
+ * `<parent-of-checkout>/.uf/<checkout-name>`, where stealth checkouts keep the
+ * real `.uf`. The overlay root comes from the checkout layout alone, never from
+ * a symlink's target, which would let any link approve itself. This is the rule
+ * `allowedRealpathRoots` in feedback-replies.ts applies to artifact writes.
+ */
+async function resolveProjectRoots(dependencies: SiblingAcquisitionDependencies): Promise<ProjectRoots> {
+  const project = await dependencies.realpath(dependencies.projectRoot)
+  try {
+    const overlay = await dependencies.realpath(join(dirname(project), ".uf", basename(project)))
+    return { project, allowed: [project, overlay] }
+  } catch {
+    return { project, allowed: [project] }
+  }
+}
+
+function isPathWithinAny(roots: readonly string[], candidate: string): boolean {
+  return roots.some((root) => isPathWithin(root, candidate))
+}
+
 function candidateDeclarations(sibling: SiblingDeclaration, projectRoot: string): CandidateDeclaration[] {
   const candidates: CandidateDeclaration[] = []
   for (const [index, path] of (sibling.local_paths ?? []).entries()) {
@@ -358,7 +397,7 @@ function rejection(
 async function verifyCandidate(
   sibling: SiblingDeclaration,
   candidate: CandidateDeclaration,
-  canonicalProjectRoot: string,
+  roots: ProjectRoots,
   dependencies: SiblingAcquisitionDependencies,
   rejections: SiblingEvidenceRejection[],
 ): Promise<VerifiedCandidate | null> {
@@ -369,9 +408,14 @@ async function verifyCandidate(
     rejections.push(rejection("candidate", candidate.label, "candidate-missing", "candidate path is unavailable"))
     return null
   }
-  if (candidate.constrainedToProject && !isPathWithin(canonicalProjectRoot, canonicalRoot)) {
+  if (candidate.constrainedToProject && !isPathWithinAny(roots.allowed, canonicalRoot)) {
     rejections.push(
-      rejection("candidate", candidate.label, "candidate-path-escape", "candidate resolves outside the project root"),
+      rejection(
+        "candidate",
+        candidate.label,
+        "candidate-path-escape",
+        "candidate resolves outside the project and overlay roots",
+      ),
     )
     return null
   }
@@ -398,7 +442,7 @@ async function verifyCandidate(
       return null
     }
     const origin = (await runGit(dependencies, ["remote", "get-url", "origin"], canonicalRoot)).stdout.trim()
-    if (normalizeGitHubRepositoryURL(origin) !== normalizeGitHubRepositoryURL(sibling.url)) {
+    if (normalizeGitHubOriginURL(origin) !== normalizeGitHubRepositoryURL(sibling.url)) {
       rejections.push(
         rejection(
           "candidate",
@@ -433,12 +477,12 @@ async function verifyCandidate(
 async function firstVerifiedCandidate(
   sibling: SiblingDeclaration,
   candidates: readonly CandidateDeclaration[],
-  canonicalProjectRoot: string,
+  roots: ProjectRoots,
   dependencies: SiblingAcquisitionDependencies,
   rejections: SiblingEvidenceRejection[],
 ): Promise<VerifiedCandidate | null> {
   for (const candidate of candidates) {
-    const verified = await verifyCandidate(sibling, candidate, canonicalProjectRoot, dependencies, rejections)
+    const verified = await verifyCandidate(sibling, candidate, roots, dependencies, rejections)
     if (verified !== null) return verified
   }
   return null
@@ -446,29 +490,29 @@ async function firstVerifiedCandidate(
 
 async function safeClonePath(
   sibling: SiblingDeclaration,
-  canonicalProjectRoot: string,
+  roots: ProjectRoots,
   dependencies: SiblingAcquisitionDependencies,
 ): Promise<string> {
   if (sibling.clone_path === undefined) throw new Error("clone_path is required")
-  const target = resolve(canonicalProjectRoot, sibling.clone_path)
-  if (!isPathWithin(canonicalProjectRoot, target)) throw new Error("clone_path escapes the project root")
+  const target = resolve(roots.project, sibling.clone_path)
+  if (!isPathWithin(roots.project, target)) throw new Error("clone_path escapes the project root")
   await dependencies.mkdir(dirname(target), { recursive: true })
   const canonicalParent = await dependencies.realpath(dirname(target))
-  if (!isPathWithin(canonicalProjectRoot, canonicalParent)) {
-    throw new Error("clone_path parent escapes the project root")
+  if (!isPathWithinAny(roots.allowed, canonicalParent)) {
+    throw new Error("clone_path parent escapes the project and overlay roots")
   }
   return target
 }
 
 async function refreshClone(
   sibling: SiblingDeclaration,
-  canonicalProjectRoot: string,
+  roots: ProjectRoots,
   dependencies: SiblingAcquisitionDependencies,
   rejections: SiblingEvidenceRejection[],
 ): Promise<VerifiedCandidate | null> {
   let clonePath: string
   try {
-    clonePath = await safeClonePath(sibling, canonicalProjectRoot, dependencies)
+    clonePath = await safeClonePath(sibling, roots, dependencies)
   } catch {
     rejections.push(
       rejection("network", "clone_path", "clone-path-invalid", "clone destination is unavailable or unsafe"),
@@ -490,7 +534,7 @@ async function refreshClone(
   }
   try {
     if (existing) {
-      const verified = await verifyCandidate(sibling, candidate, canonicalProjectRoot, dependencies, rejections)
+      const verified = await verifyCandidate(sibling, candidate, roots, dependencies, rejections)
       if (verified === null) return null
       const branchRef = `refs/heads/${sibling.default_branch}`
       const remoteRef = `refs/remotes/origin/${sibling.default_branch}`
@@ -525,7 +569,7 @@ async function refreshClone(
     )
     return null
   }
-  return verifyCandidate(sibling, candidate, canonicalProjectRoot, dependencies, rejections)
+  return verifyCandidate(sibling, candidate, roots, dependencies, rejections)
 }
 
 function globExpression(glob: string): RegExp {
@@ -726,22 +770,22 @@ async function collectEvidence(
 
 async function acquireOneSibling(
   sibling: SiblingDeclaration,
-  canonicalProjectRoot: string,
+  roots: ProjectRoots,
   dependencies: SiblingAcquisitionDependencies,
   budget: EvidenceBudget,
 ): Promise<{ readonly result: SiblingEvidenceRepositoryResult; readonly sections: readonly string[] }> {
   const rejections: SiblingEvidenceRejection[] = []
-  const candidates = candidateDeclarations(sibling, canonicalProjectRoot)
+  const candidates = candidateDeclarations(sibling, roots.project)
   let selected: VerifiedCandidate | null
   let sourceMode: SiblingSourceMode | null
   if (sibling.fetch === "clone-on-review") {
-    selected = await refreshClone(sibling, canonicalProjectRoot, dependencies, rejections)
+    selected = await refreshClone(sibling, roots, dependencies, rejections)
     if (selected === null) {
-      selected = await firstVerifiedCandidate(sibling, candidates, canonicalProjectRoot, dependencies, rejections)
+      selected = await firstVerifiedCandidate(sibling, candidates, roots, dependencies, rejections)
       sourceMode = selected === null ? null : "offline-cache"
     } else sourceMode = "clone"
   } else {
-    selected = await firstVerifiedCandidate(sibling, candidates, canonicalProjectRoot, dependencies, rejections)
+    selected = await firstVerifiedCandidate(sibling, candidates, roots, dependencies, rejections)
     sourceMode = selected?.mode ?? null
   }
   if (selected === null || sourceMode === null) {
@@ -802,9 +846,9 @@ export async function acquireSiblingEvidence(
       errors: [error instanceof Error ? error.message : "invalid sibling repository configuration"],
     }
   }
-  let canonicalProjectRoot: string
+  let roots: ProjectRoots
   try {
-    canonicalProjectRoot = await dependencies.realpath(dependencies.projectRoot)
+    roots = await resolveProjectRoots(dependencies)
   } catch {
     return {
       version: 1,
@@ -818,7 +862,7 @@ export async function acquireSiblingEvidence(
   const siblings: SiblingEvidenceRepositoryResult[] = []
   const sections: string[] = []
   for (const sibling of declaration.siblings) {
-    const acquired = await acquireOneSibling(sibling, canonicalProjectRoot, dependencies, budget)
+    const acquired = await acquireOneSibling(sibling, roots, dependencies, budget)
     siblings.push(acquired.result)
     sections.push(...acquired.sections)
   }

@@ -40,12 +40,51 @@ In both branches, never create the root as a side effect: do not run `openspec i
 
 1a. **Validate branch**
 
-    Run `git rev-parse --abbrev-ref HEAD` to get the current branch.
+   Run `git rev-parse --abbrev-ref HEAD` to get the current branch.
 
-    - If the current branch is `opsx/<change-name>`: proceed.
-    - If the current branch is NOT `opsx/<change-name>`: **STOP** with error:
-      > "Must be on branch `opsx/<change-name>` to implement this change.
-      > Run: `git checkout opsx/<change-name>`"
+   - If the current branch is `opsx/<change-name>`: proceed.
+   - If the current branch is NOT `opsx/<change-name>`: **STOP** with error:
+     > "Must be on branch `opsx/<change-name>` to implement this change.
+     > Run: `git checkout opsx/<change-name>`"
+
+1b. **Retrieve implementation context from Dewey**
+
+   Before implementing, query Dewey for relevant patterns:
+
+   - `dewey_semantic_search` with the task description to find
+     similar implementations in other repos
+   - `dewey_semantic_search_filtered` with `source_type: "web"`
+     to find relevant toolstack documentation
+   - `dewey_search` for convention pack references related to the
+     task's domain
+
+   Use the retrieved context to follow established patterns and
+   avoid reinventing solutions that already exist in the ecosystem.
+
+   If Dewey is unavailable, proceed with direct file reads of
+   convention packs and local code examples.
+
+1c. **Dewey Availability Tiers**
+
+   Adjust context retrieval based on Dewey availability:
+
+   **Tier 3 (Full Dewey)**: Use `dewey_semantic_search`,
+   `dewey_search`, `dewey_traverse`, and
+   `dewey_semantic_search_filtered` for comprehensive cross-repo
+   and toolstack context.
+
+   **Tier 2 (Graph-only, no embedding model)**: Use
+   `dewey_search` and `dewey_traverse` for keyword-based and
+   structural queries. Semantic search is unavailable.
+
+   **Tier 1 (No Dewey)**: Fall back to direct file operations:
+   - Use the Read tool to read local specs, backlog items, and
+     convention packs
+   - Use the Grep tool for keyword search across the codebase
+   - Reference `.opencode/uf/packs/` for coding standards
+
+   All tiers produce valid results. Higher tiers provide richer
+   cross-repo context but are never required.
 
 2. **Check status to understand the schema**
    ```bash
@@ -110,45 +149,6 @@ In both branches, never create the root as a side effect: do not run `openspec i
    - Progress: "N/M tasks complete"
    - Remaining tasks overview
    - Dynamic instruction from CLI
-
-5a. **Retrieve implementation context from Dewey**
-
-    Before implementing, query Dewey for relevant patterns:
-
-    - `dewey_semantic_search` with the task description to find
-      similar implementations in other repos
-    - `dewey_semantic_search_filtered` with `source_type: "web"`
-      to find relevant toolstack documentation
-    - `dewey_search` for convention pack references related to the
-      task's domain
-
-    Use the retrieved context to follow established patterns and
-    avoid reinventing solutions that already exist in the ecosystem.
-
-    If Dewey is unavailable, proceed with direct file reads of
-    convention packs and local code examples.
-
-5b. **Dewey Availability Tiers**
-
-    Adjust context retrieval based on Dewey availability:
-
-    **Tier 3 (Full Dewey)**: Use `dewey_semantic_search`,
-    `dewey_search`, `dewey_traverse`, and
-    `dewey_semantic_search_filtered` for comprehensive cross-repo
-    and toolstack context.
-
-    **Tier 2 (Graph-only, no embedding model)**: Use
-    `dewey_search` and `dewey_traverse` for keyword-based and
-    structural queries. Semantic search is unavailable.
-
-    **Tier 1 (No Dewey)**: Fall back to direct file operations:
-    - Use the Read tool to read local specs, backlog items, and
-      convention packs
-    - Use the Grep tool for keyword search across the codebase
-    - Reference `.opencode/uf/packs/` for coding standards
-
-    All tiers produce valid results. Higher tiers provide richer
-    cross-repo context but are never required.
 
 6. **Implement tasks (loop until done or blocked)**
 

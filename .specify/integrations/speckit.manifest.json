@@ -1,7 +1,7 @@
 {
   "integration": "speckit",
   "version": "1.5.1",
-  "installed_at": "2026-12-25T17:50:05.135452+00:00",
+  "installed_at": "2026-12-26T16:55:01.518204+00:00",
   "files": {
     ".specify/scripts/bash/common.sh": "a05d140bacabcf7a4bceb438a9f551787150d410a8804ca3b58e0d3b7c59d4b7",
     ".specify/scripts/bash/setup-plan.sh": "e70b9a9d61657adcef5a531d0909921079c581236b3e7f2b4b63d44b62d8b4ce",

@@ -687,7 +687,7 @@ step: run `.specify/scripts/bash/check-prerequisites.sh
 ### Step 6: Speckit Command Guardrails
 
 Inject a `## Guardrails` section into ALL 9
-`.opencode/commands/speckit.*.md` files. Use four
+`.opencode/commands/speckit.*.md` files. Use five
 variants depending on the command type.
 
 **Spec-phase commands** (get Guardrails WITH
@@ -696,14 +696,16 @@ review-rationale sentence):
 - `speckit.clarify.md`
 - `speckit.plan.md`
 - `speckit.tasks.md`
-- `speckit.analyze.md`
 - `speckit.checklist.md`
+
+**`speckit.analyze.md`** (command-specific: analysis
+guardrails — this command writes no files)
 
 **`speckit.implement.md`** (command-specific: implementation
 guardrails — this command writes source code)
 
 **`speckit.constitution.md`** (command-specific: constitution
-guardrails — writes to `.specify/memory/` and templates)
+guardrails — writes only `.specify/memory/constitution.md`)
 
 **`speckit.taskstoissues.md`** (command-specific: issue creation
 guardrails — creates GitHub issues via MCP API)
@@ -724,8 +726,8 @@ For each file:
    `✅ <filename>: guardrails injected`
 4. **If already present — spec-phase commands**: Perform
    a secondary check — search for BOTH the phrase "review
-   defeats the purpose" AND the UF-reference markers
-   `dewey_semantic_search` and
+   defeats the purpose" AND the markers
+   `dewey_semantic_search`, `.specify/feature.json` and
    `.specify/memory/constitution.md`. If the Guardrails
    heading exists but ANY of these markers is missing,
    the block is stale (pre-reconciliation): replace the
@@ -736,14 +738,15 @@ For each file:
    If ALL markers are already present, report
    `⊘ <filename>: guardrails already present (skipped)`
 5. **If already present — command-specific commands**
-   (`implement`, `constitution`, `taskstoissues`):
+   (`analyze`, `implement`, `constitution`, `taskstoissues`):
    Check for ALL of the command's correctness markers.
    A block is correct only when EVERY marker is present:
 
    | Command | Correctness markers |
    |---------|--------------------|
+   | `speckit.analyze.md` | "This command is read-only" AND `dewey_semantic_search` AND `.specify/memory/constitution.md` |
    | `speckit.implement.md` | "writes source code" AND `dewey_semantic_search` AND `.specify/memory/constitution.md` AND `/uf.review-council` |
-   | `speckit.constitution.md` | ".specify/memory/" AND `dewey_semantic_search` AND `.specify/memory/constitution.md` |
+   | `speckit.constitution.md` | "ONLY file this command may write" AND `dewey_semantic_search` AND `.specify/memory/constitution.md` |
    | `speckit.taskstoissues.md` | "GitHub issues via" |
 
    If EVERY correctness marker IS present in the existing
@@ -770,12 +773,14 @@ For each file:
   `/speckit.implement`, `/uf.unleash`, or `/uf.cobalt-crush`.
 - **NEVER modify test files, Go source, Markdown agents,
   convention packs, or config files** outside the
-  `specs/NNN-*/` feature directory.
+  `specs/NNN-*/` feature directory, except as listed here.
 - The ONLY files this command may write are:
   - `FEATURE_SPEC` (the spec.md file)
   - Files within `FEATURE_DIR` (spec artifacts:
     plan.md, tasks.md, research.md, data-model.md,
     quickstart.md, contracts/, checklists/)
+  - `.specify/feature.json` (`/speckit.specify` only, to
+    record the feature directory)
 - The user needs to review the plan before
   implementation begins. Implementing without review
   defeats the purpose of the spec-first workflow.
@@ -783,6 +788,21 @@ For each file:
   (`.specify/memory/constitution.md`) and retrieve prior
   context via Dewey (`dewey_semantic_search`) before
   writing spec artifacts.
+```
+
+**Analysis guardrails block** (`speckit.analyze.md`):
+
+```markdown
+
+## Guardrails
+
+- **This command is read-only. Do NOT modify any files.**
+  Report the findings and suggest fixes. The user decides
+  which to apply and runs a separate command to do it.
+- Consult the project constitution
+  (`.specify/memory/constitution.md`) and retrieve prior
+  context via Dewey (`dewey_semantic_search`) before
+  reporting findings.
 ```
 
 **Implement guardrails block** (`speckit.implement.md`):
@@ -812,14 +832,11 @@ For each file:
 
 ## Guardrails
 
-- This command updates the project constitution and
-  propagates changes to dependent templates.
-- The ONLY files this command may write are:
-  - `.specify/memory/constitution.md`
-  - `.specify/templates/*-template.md` (consistency
-    propagation)
-- Do NOT modify source code, test files, or any files
-  outside the `.specify/` directory.
+- The ONLY file this command may write is
+  `.specify/memory/constitution.md`. Templates and other
+  commands read the constitution at runtime.
+- Do NOT modify template files, source code, test files,
+  or any other file.
 - Consult the project constitution
   (`.specify/memory/constitution.md`) and retrieve prior
   context via Dewey (`dewey_semantic_search`) before
@@ -1007,28 +1024,32 @@ For each target file:
    the insertion location specified below.
 3. **Check** if "STOP HERE" (case-sensitive) is already
    present in the file
-4. **If already present**: Report
-   `⊘ <filename>: STOP HERE already present (skipped)`
+4. **If already present**: If it is directly before the
+   `## Guardrails` heading and matches the text below, report
+   `⊘ <filename>: STOP HERE already present (skipped)`.
+   Otherwise remove the old block, insert the one below, and
+   report `✅ <filename>: STOP HERE moved`
 5. **If not present**: Insert the STOP HERE block. Report
    `✅ <filename>: STOP HERE inserted`
 
-**What to insert**:
+**What to insert**, shown with the heading that follows it:
 
 ```markdown
 
 **STOP HERE. Do NOT proceed to implementation.**
 
-Your job is done. Report the results and prompt the
-user. The user will invoke a separate command
+The steps above are the whole job. Report the results and
+prompt the user. The user will invoke a separate command
 (`/speckit.implement`, `/uf.unleash`, or `/uf.cobalt-crush`)
 when they are ready to implement.
+
+## Guardrails
 ```
 
-**Where**: Immediately after the `## Outline` heading
-(or equivalent section heading), before the first
-numbered workflow step. If no `## Outline` heading
-exists, insert before the first numbered step in the
-file.
+**Where**: Directly before the `## Guardrails` heading that
+Step 6 added, after every workflow step. Do NOT add a second
+`## Guardrails` heading. Never put the block before the
+workflow steps: the command would stop without doing them.
 
 ### Step 11: Scaffold Comment Deduplication
 

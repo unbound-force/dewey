@@ -176,14 +176,11 @@ Check if `.specify/extensions.yml` exists in the project root.
 
 ## Guardrails
 
-- This command updates the project constitution and
-  propagates changes to dependent templates.
-- The ONLY files this command may write are:
-  - `.specify/memory/constitution.md`
-  - `.specify/templates/*-template.md` (consistency
-    propagation)
-- Do NOT modify source code, test files, or any files
-  outside the `.specify/` directory.
+- The ONLY file this command may write is
+  `.specify/memory/constitution.md`. Templates and other
+  commands read the constitution at runtime.
+- Do NOT modify template files, source code, test files,
+  or any other file.
 - Consult the project constitution
   (`.specify/memory/constitution.md`) and retrieve prior
   context via Dewey (`dewey_semantic_search`) before

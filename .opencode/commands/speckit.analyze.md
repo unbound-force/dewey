@@ -57,13 +57,6 @@ Identify inconsistencies, duplications, ambiguities, and underspecified items ac
 
 ## Execution Steps
 
-**STOP HERE. Do NOT proceed to implementation.**
-
-Your job is done. Report the results and prompt the
-user. The user will invoke a separate command
-(`/speckit.implement`, `/uf.unleash`, or `/uf.cobalt-crush`)
-when they are ready to implement.
-
 ### 1. Initialize Analysis Context
 
 Run `.specify/scripts/bash/check-prerequisites.sh --json --require-spec --require-tasks --include-tasks` once from repo root and parse JSON for FEATURE_DIR and AVAILABLE_DOCS. Derive absolute paths:
@@ -277,23 +270,19 @@ After reporting, check if `.specify/extensions.yml` exists in the project root.
 
 $ARGUMENTS
 
+**STOP HERE. Do NOT proceed to implementation.**
+
+The steps above are the whole job. Report the results and
+prompt the user. The user will invoke a separate command
+(`/speckit.implement`, `/uf.unleash`, or `/uf.cobalt-crush`)
+when they are ready to implement.
+
 ## Guardrails
 
-- **NEVER modify source code** — this command updates
-  spec artifacts ONLY. Implementation changes belong in
-  `/speckit.implement`, `/uf.unleash`, or `/uf.cobalt-crush`.
-- **NEVER modify test files, Go source, Markdown agents,
-  convention packs, or config files** outside the
-  `specs/NNN-*/` feature directory.
-- The ONLY files this command may write are:
-  - `FEATURE_SPEC` (the spec.md file)
-  - Files within `FEATURE_DIR` (spec artifacts:
-    plan.md, tasks.md, research.md, data-model.md,
-    quickstart.md, contracts/, checklists/)
-- The user needs to review the plan before
-  implementation begins. Implementing without review
-  defeats the purpose of the spec-first workflow.
+- **This command is read-only. Do NOT modify any files.**
+  Report the findings and suggest fixes. The user decides
+  which to apply and runs a separate command to do it.
 - Consult the project constitution
   (`.specify/memory/constitution.md`) and retrieve prior
   context via Dewey (`dewey_semantic_search`) before
-  writing spec artifacts.
+  reporting findings.

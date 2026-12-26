@@ -168,25 +168,25 @@ In both branches, never create the root as a side effect: do not run `openspec i
 
 4a. **Commit and push all changes**
 
-    Before archiving, ensure all work is committed:
+   Before archiving, ensure all work is committed:
 
-    1. Run `git status --short` to check for uncommitted
-       changes.
-    2. If uncommitted changes exist:
-       - Stage the change directory and implementation
-         files explicitly:
-         `git add openspec/changes/<name>/ .opencode/`
-         and any other modified files shown by
-         `git status --short`
-       - Commit with a descriptive message:
-         `git commit -m "feat(<name>): complete implementation"`
-       - Push to remote: `git push`
-    3. Verify the working tree is clean after push.
+   1. Run `git status --short` to check for uncommitted
+      changes.
+   2. If uncommitted changes exist:
+      - Stage the change directory and implementation
+        files explicitly:
+        `git add openspec/changes/<name>/ .opencode/`
+        and any other modified files shown by
+        `git status --short`
+      - Commit with a descriptive message:
+        `git commit -m "feat(<name>): complete implementation"`
+      - Push to remote: `git push`
+   3. Verify the working tree is clean after push.
 
-    **CRITICAL**: Do NOT move to the archive step with
-    uncommitted changes. All work must be committed and
-    pushed before the change directory is moved to the
-    archive.
+   **CRITICAL**: Do NOT move to the archive step with
+   uncommitted changes. All work must be committed and
+   pushed before the change directory is moved to the
+   archive.
 
 5. **Perform the archive**
 
@@ -207,14 +207,14 @@ In both branches, never create the root as a side effect: do not run `openspec i
 
 5a. **Return to main branch**
 
-    After the archive move completes:
-    ```bash
-    git checkout main
-    ```
+   After the archive move completes:
+   ```bash
+   git checkout main
+   ```
 
-    The `opsx/<name>` branch still exists locally. Note in the
-    summary that the developer can delete it manually with
-    `git branch -d opsx/<name>` if desired.
+   The `opsx/<name>` branch still exists locally. Note in the
+   summary that the developer can delete it manually with
+   `git branch -d opsx/<name>` if desired.
 
 6. **Display summary**
 

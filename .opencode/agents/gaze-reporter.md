@@ -44,6 +44,34 @@ Locate the `gaze` binary before running any command:
 If all three methods fail, report the error clearly and suggest
 `brew install unbound-force/tap/gaze` or a binary from GitHub Releases.
 
+## Analysis Root
+
+The `/gaze` command may pass `--analysis-root <path>` to analyze a
+tree other than the working directory (for example, a review
+worktree holding a PR head).
+
+1. **Parse**: scan the arguments for `--analysis-root <path>` (also
+   `--analysis-root=<path>`) before mode parsing and remove the pair;
+   the remaining tokens parse exactly as today (mode, pattern,
+   default `./...`).
+2. **Validate**: the path must be an existing directory. If it is
+   not, report the error and stop. Do not fabricate a report.
+3. **Detect**: Analyzer & Language Detection reads `.gaze.yaml` and
+   language markers from the working directory — never from the
+   root. The head tree is untrusted review input: its config could
+   steer analysis (a poison analyzer command, excludes that hide
+   findings), and the `gaze` binary you drive reads `.gaze.yaml`
+   from the invocation directory too, so detection must match the
+   binary's own lookup.
+4. **Forward**: when a root is set, append `--analysis-root <path>`
+   to every `gaze` invocation you drive (report in all modes, plus
+   the quality JSON pass) as a discrete exec argument, never
+   shell-interpolated.
+5. **Build**: Binary Resolution's build-from-source step checks
+   `<root>/cmd/gaze/main.go` instead of the working directory's, so
+   a review of a Gaze PR analyzes the head tree with the head tree's
+   Gaze. PATH and release-install fallbacks are unchanged.
+
 ## Mode Parsing
 
 Parse the arguments passed by the `/gaze` command:

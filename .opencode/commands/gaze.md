@@ -20,8 +20,13 @@ Delegates to the `gaze-reporter` agent which runs the appropriate
 ## Usage
 
 ```
-/gaze [mode] [package-pattern]
+/gaze [--analysis-root <path>] [mode] [package-pattern]
 ```
+
+`--analysis-root <path>` (optional) analyzes the tree at `<path>` —
+for example, a review worktree holding a PR head — instead of the
+working directory. The agent validates the directory and runs every
+analysis there.
 
 ### Modes
 
@@ -39,6 +44,7 @@ Delegates to the `gaze-reporter` agent which runs the appropriate
 /gaze quality ./pkg/api         # Test quality for one package
 /gaze crap                      # CRAP scores for ./... (default)
 /gaze                           # Full report for ./... (default)
+/gaze --analysis-root .uf/review-head/1 crap  # CRAP scores for a review worktree
 ```
 
 ## Instructions

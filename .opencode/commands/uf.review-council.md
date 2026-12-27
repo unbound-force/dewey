@@ -724,13 +724,44 @@ Review the current codebase for compliance with the Behavioral Constraints in `A
    #### Phase 1b -- Gaze Quality Analysis (conditional)
 
    For PR input whose prepare result carries a
-   `gaze_skip_note` (method `worktree`), skip this phase
-   with that rendered note verbatim — "Gaze skipped: the
-   PR head is in a temporary worktree and gaze-reporter
-   has no root argument" — and proceed. Running Gaze from
-   the agent's checkout would score the wrong code. With
-   `method: "checkout"` (or local input), `gaze_skip_note`
-   is null; continue below.
+   `gaze_skip_note` (method `worktree`), either forward the
+   worktree root to Gaze or fall back to the skip note
+   (RCGR-FR-001, RCGR-FR-002; D1, D2, D3). Probe the
+   installed `gaze-reporter` for `--analysis-root` support:
+
+   - Read `.opencode/agents/gaze-reporter.md` with the Read
+     tool and check for the literal `--analysis-root` in its
+     "Analysis Root" section (the string PR #1760 added).
+   - If the string is present, `gaze-reporter` supports the
+     flag; if absent, it does not (older scaffolded installs).
+
+   Branch on the probe result:
+
+   - **Supported — forward the root**: Continue to steps a/b
+     below. When `gaze` is available, invoke the
+     `gaze-reporter` agent via the Task tool
+     (subagent_type: `gaze-reporter`) with prompt
+     `"--analysis-root <root> full"` where `<root>` is the
+     prepare `root` (the PR head tree). The report covers the
+     tree at `<root>` (the prepared `head_sha`), not the
+     agent's checkout, while config and baseline stay in the
+     invocation directory (RCGR-FR-003; D1, D3). Running Gaze
+     from the agent's checkout would score the wrong code
+     — forwarding `<root>` avoids that. Pass `<root>` as a
+     discrete Task prompt argument, never shell-interpolated.
+
+   - **Unsupported — fallback**: Skip this phase with the
+     tool-rendered `gaze_skip_note` verbatim (DE-003) —
+     "Gaze skipped: the PR head is in a temporary worktree
+     and gaze-reporter has no root argument" — and proceed.
+     No Gaze runs on either the worktree or the agent
+     checkout; the fallback keeps older scaffolds safe
+     (RCGR-FR-002; D2).
+
+   With `method: checkout` (or local/uncommitted input),
+   `gaze_skip_note` is null; keep the checkout path as
+   `full` with no `--analysis-root` argument and continue
+   below (RCGR-FR-001 checkout scenario).
 
    a. Check if `gaze` is available:
       ```bash
@@ -740,10 +771,13 @@ Review the current codebase for compliance with the Behavioral Constraints in `A
    b. **If `gaze` is available**: invoke the
       `gaze-reporter` agent via the Task tool
       (subagent_type: `gaze-reporter`) with prompt
-      `"full"` to produce a comprehensive quality
-      report (CRAP scores, quality metrics,
-      classification, health assessment). Capture
-      the agent's output as the **Gaze Report**.
+      `"--analysis-root <root> full"` on the worktree path
+      where the probe showed support (where `<root>` is the
+      prepare `root`), or `"full"` on the checkout/local path
+      with no root, to produce a comprehensive quality report
+      (CRAP scores, quality metrics, classification, health
+      assessment). Capture the agent's output as the
+      **Gaze Report**.
 
    c. **If `gaze` is NOT available**: skip with an
       informational note:

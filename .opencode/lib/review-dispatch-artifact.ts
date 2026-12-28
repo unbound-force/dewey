@@ -176,3 +176,63 @@ export function parseReviewDispatchArtifactDetail(
   })
   return { ...summary, correlationId, findingCount: rawFindings.length, findings }
 }
+
+/** UUID shape the review-dispatch schema's `$defs.uuid` accepts. */
+export const DISPATCH_CORRELATION_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+/** The identity of one review-council PR dispatch (triage-dispatch-link). */
+export interface CouncilPrDispatchSummary {
+  /** Artifact file name in the flat store (recency tie-break). */
+  readonly source: string
+  /** Dispatch correlation ID (payload.correlation_id, a uuid). */
+  readonly correlationId: string
+  /** Pull request the dispatch reviewed (payload.input_context.pr_number). */
+  readonly prNumber: number
+  /** Head SHA the dispatch reviewed (payload.input_context.head_sha). */
+  readonly headSha: string
+  /** Envelope write time in epoch ms (a missing timestamp sorts oldest). */
+  readonly writtenAt: number
+}
+
+/**
+ * Parse one dispatch artifact envelope into the identity of a
+ * review-council PR dispatch: correlation ID, PR number, reviewed head
+ * and write time. Returns null for anything else — malformed JSON, a
+ * foreign artifact type, another command (address-feedback's own Tier 2
+ * dispatches, triage-issue), a non-PR input context, or a correlation ID
+ * that is not a uuid — so a feedback-triage artifact never names a
+ * dispatch the schema would reject (triage-dispatch-link design D2).
+ */
+export function parseCouncilPrDispatch(raw: string, source: string): CouncilPrDispatchSummary | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (!isRecord(parsed) || parsed.artifact_type !== REVIEW_DISPATCH_ARTIFACT_TYPE) return null
+  const payload = parsed.payload
+  if (!isRecord(payload) || payload.command !== "review-council") return null
+  const inputContext = payload.input_context
+  if (!isRecord(inputContext) || inputContext.kind !== "pr") return null
+  const { correlation_id: correlationId } = payload
+  const { pr_number: prNumber, head_sha: headSha } = inputContext
+  if (
+    typeof correlationId !== "string" ||
+    !DISPATCH_CORRELATION_ID_PATTERN.test(correlationId) ||
+    typeof prNumber !== "number" ||
+    !Number.isInteger(prNumber) ||
+    typeof headSha !== "string"
+  ) {
+    return null
+  }
+  const writtenAt = typeof parsed.timestamp === "string" ? Date.parse(parsed.timestamp) : Number.NaN
+  return {
+    source,
+    correlationId,
+    prNumber,
+    headSha,
+    writtenAt: Number.isNaN(writtenAt) ? 0 : writtenAt,
+  }
+}

@@ -1444,8 +1444,8 @@ threads) and never changes the triage verdict.
 
 Call the `write_feedback_triage_artifact` plugin tool once. It writes
 the artifact to `.uf/artifacts/feedback-triage/pr-<PR_NUMBER>-round-<M>.json`.
-This existing feedback-triage artifact uses schema 1.1.0
-(`schemas/feedback-triage/v1.1.0.schema.json`). It is emitted in addition to each Tier 2 `review-dispatch` artifact and returned
+This existing feedback-triage artifact uses schema 1.2.0
+(`schemas/feedback-triage/v1.2.0.schema.json`). It is emitted in addition to each Tier 2 `review-dispatch` artifact and returned
 canonical `review-verdict` version 2 decision; it does not replace or embed
 either new contract.
 
@@ -1478,6 +1478,9 @@ Then call `write_feedback_triage_artifact` once, with:
   4.1 through 4.4 fixes are committed, or the pre-fix HEAD when no
   fixes were needed; both are simply the current HEAD. Never reuse
   the frozen Section 1.2 `head_sha` after fixes have added commits.
+- `head_sha`: the frozen Section 1.2 `head_sha`, unchanged — the
+  head this round triaged. The tool records it and finds the
+  council dispatch the round answers from it.
 - `backlog_item_id`: the linked issue number, or `PR-<PR_NUMBER>`
 - `items`: the built items, in posting order
 - `replies_result`: the `post_feedback_replies` success data, when
@@ -1495,7 +1498,8 @@ nulls as data, recording reality rather than an error.
 The tool owns the mechanics: it joins each FILE item to its filed
 issue from the replies result by comment identity (cross-checking
 the decisions), derives the summary counts, scans the next round
-number, renders and validates the 1.1.0 envelope, writes it
+number, records the dispatch the round answers, renders and
+validates the 1.2.0 envelope, writes it
 atomically, and clears the `uf.address-feedback` progress state —
 a clear failure is a warning, not a failed call, because the
 artifact is already durable. Print the returned `summary` line

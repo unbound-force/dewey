@@ -4211,12 +4211,12 @@ export function createCreateChildIssueTool(deps: FeedbackReplyDeps): ReturnType<
 /**
  * Factory for the write_feedback_triage_artifact tool (issue #1022, the
  * extract-feedback-triage-artifact-tool change): renders and writes the
- * feedback-triage 1.1.0 artifact for /uf.address-feedback in one call.
+ * feedback-triage 1.2.0 artifact for /uf.address-feedback in one call.
  * Judgment products (PR identity, artifact context, the per-item triage
  * records carrying their Section 4.6 comment identity, and the
  * post_feedback_replies success data when replies were posted) arrive as
  * validated parameters; the mechanical chain — the FILE/REPLY join, the
- * summary counts, the round scan, the render, the 1.1.0 payload
+ * summary counts, the round scan, the render, the 1.2.0 payload
  * validation, the atomic write, and the terminal progress clear — runs
  * in lib/feedback-replies.ts. Failures use the fetch-tool error contract
  * (`error: true`, code, message, retryable) alongside `status: "error"`.
@@ -4227,11 +4227,13 @@ export function createCreateChildIssueTool(deps: FeedbackReplyDeps): ReturnType<
 export function createWriteFeedbackTriageArtifactTool(deps: FeedbackReplyDeps): ReturnType<typeof tool> {
   return tool({
     description:
-      "Render and write the /uf.address-feedback feedback-triage 1.1.0 artifact in one call. " +
+      "Render and write the /uf.address-feedback feedback-triage 1.2.0 artifact in one call. " +
       "Joins FILE items to their filed issues from the post_feedback_replies success data by " +
       "comment identity (cross-checking the decisions; a mismatch fails invalid_input with " +
-      "nothing written), derives the summary counts, scans the next round number, renders the " +
-      "envelope, validates the payload against the 1.1.0 shape, and writes it atomically to " +
+      "nothing written), derives the summary counts, scans the next round number, records " +
+      "head_sha and the council dispatch the round answers (the given dispatch_correlation_id, " +
+      "else the newest review-council dispatch for the PR at head_sha), renders the " +
+      "envelope, validates the payload against the 1.2.0 shape, and writes it atomically to " +
       ".uf/artifacts/feedback-triage/pr-<N>-round-<M>.json (0o600 files under 0o700 directories, " +
       "symlink refusal). On success clears the uf.address-feedback progress state through the " +
       "same branch-keyed path clear_progress uses — a clear failure is a warning, not a failed " +

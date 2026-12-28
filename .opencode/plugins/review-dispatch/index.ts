@@ -1294,7 +1294,8 @@ interface PlanEntry {
 interface PlanOmission {
   readonly agent: string
   readonly reason_code: "duplicate-model-variant"
-  readonly model: string
+  /** null when the omitted run would have inherited the parent session's model. */
+  readonly model: string | null
   readonly variant: string | null
 }
 
@@ -1916,6 +1917,17 @@ function addAugmentation(
   ]
 }
 
+/**
+ * Drops an agent's runs that repeat an earlier run's model and variant,
+ * keeping the first occurrence. A model-less advisor or host run inherits
+ * the parent session's active model at execution (RD-FR-063), so two such
+ * runs with the same variant run on the same model and are duplicates too:
+ * a heavy-tier change on a matrix with model-less profiles otherwise runs
+ * divisor-adversary and divisor-architect twice on the parent's model. An
+ * inherited run never matches a run with a configured model, since the
+ * parent's model isn't known at plan time. Model-less explicit runs are
+ * invalid (RD-FR-064) and pass through to report their errors.
+ */
 function deduplicateRuns(
   agent: string,
   runs: readonly ResolvedRun[],
@@ -1924,11 +1936,13 @@ function deduplicateRuns(
   const deduplicated: ResolvedRun[] = []
   const omissions: PlanOmission[] = []
   for (const run of runs) {
-    if (run.model === null) {
+    if (run.model === null && run.source === "explicit") {
       deduplicated.push(run)
       continue
     }
-    const key = `${run.model}\0${run.variant ?? ""}`
+    // \u0001 cannot appear in a model id, so the inherited key never
+    // collides with a configured model's key.
+    const key = `${run.model ?? "\u0001inherit"}\0${run.variant ?? ""}`
     if (seen.has(key)) {
       omissions.push({
         agent,
@@ -8069,6 +8083,7 @@ async function dispatchReviewRuns(
   deps: DispatchAgentRunDependencies,
   siblingDeps: SiblingAcquisitionDependencies,
   projectRoot: string,
+  gazeStore: GazeReportStore = createGazeReportStore(),
 ): Promise<z.infer<typeof DispatchReviewRunsOutputSchema>> {
   const parsed = DispatchReviewRunsInputSchema.safeParse(rawInput)
   if (!parsed.success) {
@@ -8159,6 +8174,38 @@ async function dispatchReviewRuns(
     }
   }
 
+  // Issue #1793: in a PR review with divisor-gaze-testing planned, the
+  // plugin delivers the Gaze report (or a note saying why it is absent)
+  // itself, from its store or a fresh fetch, instead of relying on the
+  // model to copy it into gaze_ci_report. Only code reviews carry Gaze
+  // data; other modes pass the caller's slot through.
+  const gazeSlot: GazeSlotResolution =
+    input.mode !== "code"
+      ? { ok: true, slot: input.gaze_ci_report, source: input.gaze_ci_report === undefined ? null : "caller" }
+      : await resolveGazeSlot(
+          inputContext,
+          includedEntries.map((entry) => entry.agent),
+          input.gaze_ci_report,
+          gazeStore,
+        )
+  if (!gazeSlot.ok) {
+    return {
+      status: "error",
+      correlation_id: correlationId,
+      runs_completed: 0,
+      runs_failed: 0,
+      runs_skipped: includedEntries.length,
+      findings: [],
+      proposals: [],
+      warnings,
+      message: gazeSlot.message,
+      retryable: false,
+    }
+  }
+  if (gazeSlot.source === "plugin" || gazeSlot.source === "fetched") {
+    warnings.push(`gaze report for ${GAZE_TESTING_AGENT} supplied by the plugin (${gazeSlot.source})`)
+  }
+
   // Step 2 (FR-004): Build review prompts for included agents. The prompts
   // land under this invocation's dispatch session (correlation minted above
   // per design D1), not the prompts-<uuid> temp fallback.
@@ -8176,10 +8223,10 @@ async function dispatchReviewRuns(
       existing_reviews: input.existing_reviews,
       walkthrough: input.walkthrough,
       review_context: input.review_context,
-      // Gaze slot pass-through (review-pr-ci-gaze-report RPGR-FR-007):
+      // Gaze slot (review-pr-ci-gaze-report RPGR-FR-007, issue #1793):
       // buildReviewPrompts injects it only into divisor-gaze-testing's
       // prompt.
-      gaze_ci_report: input.gaze_ci_report,
+      gaze_ci_report: gazeSlot.slot,
     },
     projectRoot,
     correlationId,
@@ -8453,6 +8500,7 @@ export function createDispatchReviewRunsTool(
   deps: DispatchAgentRunDependencies,
   siblingDeps: SiblingAcquisitionDependencies,
   projectRoot: string,
+  gazeStore: GazeReportStore = createGazeReportStore(),
 ): ReturnType<typeof tool> {
   return tool({
     description:
@@ -8474,7 +8522,7 @@ export function createDispatchReviewRunsTool(
       args,
       context,
     ): Promise<{ readonly output: string; readonly metadata: z.infer<typeof DispatchReviewRunsOutputSchema> }> {
-      const result = await dispatchReviewRuns(args, context, deps, siblingDeps, projectRoot)
+      const result = await dispatchReviewRuns(args, context, deps, siblingDeps, projectRoot, gazeStore)
       // D3: the summary carries the correlation ID (rendered as "none" for
       // the pre-parse validation-failure result, which mints nothing) so the
       // dispatch session is addressable from the prose output alone.
@@ -12995,7 +13043,7 @@ async function fetchGazeCiReport(prNumber: number, headSha: string): Promise<Fet
  * @returns An OpenCode tool definition taking a validated PR number
  *   and head SHA, returning the report-or-reason envelope as JSON.
  */
-function createFetchGazeCiReportTool(): ReturnType<typeof tool> {
+function createFetchGazeCiReportTool(store: GazeReportStore): ReturnType<typeof tool> {
   return tool({
     description:
       "Fetch the CI Gaze report for a PR's frozen head SHA, or a structured unavailability reason, then " +
@@ -13023,10 +13071,825 @@ function createFetchGazeCiReportTool(): ReturnType<typeof tool> {
         }
         return { output: JSON.stringify(result, null, 2) }
       }
-      const result = await fetchGazeCiReport(parsed.data.pr_number, parsed.data.head_sha)
+      // Issue #1793: the store keeps the outcome for this PR and head SHA,
+      // so dispatch_review_runs delivers it without the model copying it.
+      const result = await store.fetch(parsed.data.pr_number, parsed.data.head_sha)
       return { output: JSON.stringify(result, null, 2) }
     },
   })
+}
+
+// ── Plugin-owned Gaze report (issue #1793) ────────────────────
+//
+// The Gaze report used to reach divisor-gaze-testing only when the model
+// copied fetch_gaze_ci_report's result into dispatch_review_runs'
+// gaze_ci_report slot. The slot was optional, so a forgotten copy (or a
+// report lost to compaction) went unnoticed and the persona reviewed
+// without Gaze data. The plugin now keeps every fetch result for its PR
+// and head SHA, and dispatch_review_runs puts it into the prompt itself,
+// fetching it when it has none.
+
+/** A fetch outcome worth keeping: a report or a structured unavailability. */
+type GazeFetchOutcome = FetchGazeCiReportOutput | FetchGazeCiReportUnavailable
+
+/** Fetches the Gaze report for a PR and head SHA (fetchGazeCiReport in production). */
+export type GazeReportFetcher = (prNumber: number, headSha: string) => Promise<FetchGazeCiReportResult>
+
+/**
+ * Per-plugin store of Gaze fetch outcomes keyed by PR number and head SHA.
+ * One instance is shared by fetch_gaze_ci_report, dispatch_review_runs and
+ * assess_quality_gates, so the report the fetch tool saw is the report the
+ * dispatch delivers, whatever the model forwards.
+ */
+export interface GazeReportStore {
+  /** Keeps an outcome for the PR and head SHA (the newest wins). */
+  remember(prNumber: number, headSha: string, outcome: GazeFetchOutcome): void
+  /** Returns the kept outcome for the PR and head SHA, if any. */
+  lookup(prNumber: number, headSha: string): GazeFetchOutcome | undefined
+  /** Fetches the report and keeps the outcome unless the fetch errored. */
+  fetch(prNumber: number, headSha: string): Promise<FetchGazeCiReportResult>
+}
+
+/** Bound on kept outcomes; the oldest entry is dropped first. */
+const GAZE_REPORT_STORE_LIMIT = 32
+
+/**
+ * Creates a Gaze report store.
+ * @param fetcher The fetch used when the store has no usable outcome.
+ * @returns A store bounded to GAZE_REPORT_STORE_LIMIT entries.
+ */
+export function createGazeReportStore(fetcher: GazeReportFetcher = fetchGazeCiReport): GazeReportStore {
+  const entries = new Map<string, GazeFetchOutcome>()
+  const key = (prNumber: number, headSha: string): string => `${prNumber}:${headSha.toLowerCase()}`
+  const remember = (prNumber: number, headSha: string, outcome: GazeFetchOutcome): void => {
+    const entryKey = key(prNumber, headSha)
+    entries.delete(entryKey)
+    entries.set(entryKey, outcome)
+    while (entries.size > GAZE_REPORT_STORE_LIMIT) {
+      const oldest = entries.keys().next().value
+      if (oldest === undefined) break
+      entries.delete(oldest)
+    }
+  }
+  return {
+    remember,
+    lookup: (prNumber, headSha) => entries.get(key(prNumber, headSha)),
+    async fetch(prNumber, headSha) {
+      const result = await fetcher(prNumber, headSha)
+      if (!("error" in result)) remember(prNumber, headSha, result)
+      return result
+    },
+  }
+}
+
+/**
+ * Turns a fetch result into the prompt slot. A structured fetch error
+ * becomes a tool-rendered fetch_error note, so divisor-gaze-testing is told
+ * why Gaze data is absent instead of getting nothing.
+ * @param result The fetch outcome or structured error.
+ * @param headSha The PR head SHA the fetch was for.
+ * @returns The slot carrying the report or the unavailability note.
+ */
+export function gazeSlotFromResult(result: FetchGazeCiReportResult, headSha: string): GazeCiReportSlot {
+  if ("error" in result) {
+    const provenance: GazeReportProvenance = { head_sha: headSha.toLowerCase(), run_id: null, conclusion: null }
+    return {
+      gaze_unavailable_note: renderGazeUnavailableNote(
+        "fetch_error",
+        provenance,
+        `the report fetch failed: ${result.code}`,
+      ),
+    }
+  }
+  if (result.available) return { report: result.report, provenance: result.provenance }
+  return { gaze_unavailable_note: result.gaze_unavailable_note }
+}
+
+/** Outcome of resolving the Gaze slot for one dispatch. */
+type GazeSlotResolution =
+  | { readonly ok: true; readonly slot: GazeCiReportSlot | undefined; readonly source: string | null }
+  | { readonly ok: false; readonly message: string }
+
+/**
+ * Decides the Gaze slot dispatch_review_runs delivers. Outside a PR review,
+ * or when divisor-gaze-testing is not planned, the caller's slot passes
+ * through unchanged. In a PR review with the persona planned, the persona
+ * always gets a report or a note: the store's outcome for the PR and head
+ * SHA wins, then the caller's slot, then a fresh fetch. A retryable kept
+ * outcome (the run was still going) is fetched again first. A caller report
+ * for another head SHA is refused.
+ * @param inputContext The dispatch's input context.
+ * @param agents The included plan agents.
+ * @param callerSlot The gaze_ci_report the caller passed, if any.
+ * @param store The plugin's Gaze report store.
+ * @returns The slot and where it came from, or a refusal.
+ */
+export async function resolveGazeSlot(
+  inputContext: z.infer<typeof InputContextSchema>,
+  agents: readonly string[],
+  callerSlot: GazeCiReportSlot | undefined,
+  store: GazeReportStore,
+): Promise<GazeSlotResolution> {
+  if (inputContext.kind !== "pr" || !agents.includes(GAZE_TESTING_AGENT)) {
+    return { ok: true, slot: callerSlot, source: callerSlot === undefined ? null : "caller" }
+  }
+  const prNumber = inputContext.pr_number
+  const headSha = inputContext.head_sha.toLowerCase()
+  const callerSha = callerSlot?.provenance?.head_sha.toLowerCase()
+  if (callerSlot?.report !== undefined && callerSha !== headSha) {
+    return {
+      ok: false,
+      message:
+        `gaze_ci_report is for head SHA ${callerSha ?? "unknown"}, not the PR head SHA ${headSha}; ` +
+        "a report from another SHA is never delivered",
+    }
+  }
+  const kept = store.lookup(prNumber, headSha)
+  if (kept !== undefined && (kept.available || !kept.retryable)) {
+    return { ok: true, slot: gazeSlotFromResult(kept, headSha), source: "plugin" }
+  }
+  if (callerSlot !== undefined && kept === undefined) {
+    return { ok: true, slot: callerSlot, source: "caller" }
+  }
+  try {
+    const fetched = await store.fetch(prNumber, headSha)
+    return { ok: true, slot: gazeSlotFromResult(fetched, headSha), source: "fetched" }
+  } catch (error: unknown) {
+    return {
+      ok: false,
+      message: `the Gaze report for PR #${prNumber} could not be fetched: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    }
+  }
+}
+
+// ── assess_quality_gates (issue #1793) ────────────────────────
+//
+// A failing quality gate on the PR head must stop an approval. Step 3a of
+// /uf.review-pr calls a check pre-existing when it also fails on the base,
+// which is right for a broken test and wrong for a quality gate: a base
+// over a whole-repo limit says nothing about whether the PR made it worse.
+// This tool owns that decision. It reads the gate check runs on the head
+// (and, for a failing Gaze gate, the Gaze threshold lines on head and
+// base), then applies them to the review verdict. It only ever tightens
+// the verdict, and no persona output reaches it.
+
+/** Where the gate configuration lives (optional; defaults apply without it). */
+export const QUALITY_GATES_PATH = ".uf/quality-gates.yaml"
+
+const QualityGateConfigSchema = z
+  .object({
+    name: z.string().min(1).max(128),
+    kind: z.enum(["gaze", "generic"]),
+    checks: z.array(z.string().min(1).max(128)).min(1).max(32),
+  })
+  .strict()
+
+const QualityGatesFileSchema = z
+  .object({
+    gates: z.array(QualityGateConfigSchema).max(32),
+  })
+  .strict()
+
+/** One configured quality gate: a label, how its output is read, and check-name substrings. */
+export type QualityGateConfig = z.infer<typeof QualityGateConfigSchema>
+
+/**
+ * Default gates when .uf/quality-gates.yaml is absent. Check names differ
+ * per repo, so they match by case-insensitive substring.
+ */
+export const DEFAULT_QUALITY_GATES: readonly QualityGateConfig[] = [
+  { name: "Gaze", kind: "gaze", checks: ["gaze"] },
+  { name: "vibe-check", kind: "generic", checks: ["vibe-check", "vibe check", "vibe_check", "vibecheck"] },
+]
+
+/**
+ * Loads the quality gate configuration.
+ * @param dependencies Reads and parses repository files.
+ * @returns The configured gates (defaults when the file is absent), or an error message.
+ */
+export async function loadQualityGates(
+  dependencies: PlannerDependencies,
+): Promise<{ readonly gates: readonly QualityGateConfig[]; readonly source: string } | { readonly error: string }> {
+  let text: string
+  try {
+    text = await dependencies.readText(QUALITY_GATES_PATH)
+  } catch (error: unknown) {
+    if ((error as { code?: unknown } | null)?.code === "ENOENT") {
+      return { gates: DEFAULT_QUALITY_GATES, source: "defaults" }
+    }
+    return { error: `${QUALITY_GATES_PATH} could not be read: ${error instanceof Error ? error.message : String(error)}` }
+  }
+  let raw: unknown
+  try {
+    raw = dependencies.parseYaml(text)
+  } catch (error: unknown) {
+    return { error: `${QUALITY_GATES_PATH} is not valid YAML: ${error instanceof Error ? error.message : String(error)}` }
+  }
+  const parsed = QualityGatesFileSchema.safeParse(raw)
+  if (!parsed.success) {
+    return { error: `${QUALITY_GATES_PATH} is invalid: ${formatValidationError(parsed.error)}` }
+  }
+  return { gates: parsed.data.gates, source: QUALITY_GATES_PATH }
+}
+
+/** One Gaze threshold result line, e.g. `CRAPload: 253/250 (FAIL)`. */
+export interface GazeThresholdResult {
+  readonly metric: string
+  readonly actual: number | null
+  readonly limit: number
+  readonly passed: boolean
+}
+
+/**
+ * Gaze's threshold lines (internal/aireport/runner.go,
+ * evaluateAndPrintThresholds): `<Name>: <actual|N/A>/<limit> (PASS|FAIL)`,
+ * where an unavailable metric is named `<Name> (unavailable)`.
+ */
+const GAZE_THRESHOLD_LINE = /^([A-Za-z]+(?: \(unavailable\))?): (N\/A|-?\d+)\/(-?\d+) \((PASS|FAIL)\)$/
+
+/** Metrics where a lower value is better; AvgContractCoverage is the one higher-is-better metric. */
+const GAZE_LOWER_IS_BETTER = new Set(["CRAPload", "GazeCRAPload"])
+const GAZE_HIGHER_IS_BETTER = new Set(["AvgContractCoverage"])
+
+/**
+ * Reads Gaze's threshold result lines from a job log. The last line per
+ * metric wins.
+ * @param logText The job log (untrusted data, only matched).
+ * @returns The threshold results, and whether Gaze's change gate failed.
+ */
+export function parseGazeThresholds(logText: string): {
+  readonly results: readonly GazeThresholdResult[]
+  readonly changeGateFailed: boolean
+} {
+  const byMetric = new Map<string, GazeThresholdResult>()
+  let changeGateFailed = false
+  for (const rawLine of logText.split("\n")) {
+    const line = stripGazeLogTimestamp(rawLine.replace(/\r$/, "")).trim()
+    if (line.startsWith("change gate: FAIL")) changeGateFailed = true
+    const match = GAZE_THRESHOLD_LINE.exec(line)
+    if (match === null) continue
+    const metric = match[1]
+    byMetric.set(metric, {
+      metric,
+      actual: match[2] === "N/A" ? null : Number(match[2]),
+      limit: Number(match[3]),
+      passed: match[4] === "PASS",
+    })
+  }
+  return { results: [...byMetric.values()], changeGateFailed }
+}
+
+/** Head-vs-base verdict for a failing Gaze gate. */
+export interface GazeComparison {
+  readonly noWorse: boolean
+  readonly detail: string
+}
+
+/**
+ * Decides whether a failing Gaze gate is only a whole-repo limit the base
+ * already broke, with the head no worse. Every failing head metric needs a
+ * known direction and a base value it does not exceed.
+ * @param head Threshold results parsed from the head log.
+ * @param base Threshold results parsed from the base log, or null when the base was not measured.
+ * @param headChangeGateFailed Whether Gaze's per-PR change gate failed on the head.
+ * @returns Whether the head is no worse, and the numbers behind it.
+ */
+export function compareGazeThresholds(
+  head: readonly GazeThresholdResult[],
+  base: readonly GazeThresholdResult[] | null,
+  headChangeGateFailed: boolean,
+): GazeComparison {
+  if (headChangeGateFailed) {
+    return { noWorse: false, detail: "Gaze's change gate failed: this PR's changed functions exceed the threshold" }
+  }
+  const failing = head.filter((result) => !result.passed)
+  if (failing.length === 0) {
+    return { noWorse: false, detail: "the check failed but its log has no failing Gaze threshold line to compare" }
+  }
+  const parts: string[] = []
+  let noWorse = true
+  for (const result of failing) {
+    const headText = `${result.metric} ${result.actual ?? "N/A"}/${result.limit} on head`
+    if (result.actual === null) {
+      noWorse = false
+      parts.push(`${headText} (not measured)`)
+      continue
+    }
+    const lowerIsBetter = GAZE_LOWER_IS_BETTER.has(result.metric)
+    if (!lowerIsBetter && !GAZE_HIGHER_IS_BETTER.has(result.metric)) {
+      noWorse = false
+      parts.push(`${headText} (unknown metric, cannot compare)`)
+      continue
+    }
+    const baseResult = base?.find((entry) => entry.metric === result.metric)
+    if (baseResult === undefined || baseResult.actual === null) {
+      noWorse = false
+      parts.push(`${headText}, base not measured`)
+      continue
+    }
+    const worse = lowerIsBetter ? result.actual > baseResult.actual : result.actual < baseResult.actual
+    if (worse) noWorse = false
+    parts.push(`${headText}, ${baseResult.actual} on base${worse ? " (worse)" : ""}`)
+  }
+  return { noWorse, detail: parts.join("; ") }
+}
+
+/** Minimal check-run fields the gate assessment reads. */
+interface GateCheckRun {
+  readonly id: number
+  readonly name: string
+  readonly head_sha: string
+  readonly status: string | null
+  readonly conclusion: string | null
+  readonly started_at: string | null
+}
+
+/** Gate states: passed, failed (blocks), failed but no worse than base (does not block), or not measured. */
+export type QualityGateState = "passed" | "failed" | "failed_not_worse" | "not_measured"
+
+/** One assessed gate check. */
+export interface QualityGateResult {
+  readonly gate: string
+  readonly kind: QualityGateConfig["kind"]
+  readonly check: string | null
+  readonly check_run_id: number | null
+  readonly conclusion: string | null
+  readonly state: QualityGateState
+  readonly blocking: boolean
+  readonly detail: string
+}
+
+/** Conclusions that mean the gate measured and passed. */
+const GATE_PASS_CONCLUSIONS = new Set(["success", "neutral"])
+
+/**
+ * Picks the latest run per check name (a re-run supersedes earlier runs).
+ * @param runs Check runs on one commit.
+ * @param sha The commit SHA the runs must carry.
+ * @param patterns Case-insensitive check-name substrings.
+ * @returns The latest run for each matching check name, sorted by name.
+ */
+export function latestGateRuns(
+  runs: readonly GateCheckRun[],
+  sha: string,
+  patterns: readonly string[],
+): GateCheckRun[] {
+  const lowered = patterns.map((pattern) => pattern.toLowerCase())
+  const startedAt = (run: GateCheckRun): number => {
+    const parsed = run.started_at === null ? Number.NaN : Date.parse(run.started_at)
+    return Number.isNaN(parsed) ? 0 : parsed
+  }
+  const latest = new Map<string, GateCheckRun>()
+  for (const run of runs) {
+    if (run.head_sha.toLowerCase() !== sha.toLowerCase()) continue
+    const name = run.name.toLowerCase()
+    if (!lowered.some((pattern) => name.includes(pattern))) continue
+    const current = latest.get(run.name)
+    if (
+      current === undefined ||
+      startedAt(run) > startedAt(current) ||
+      (startedAt(run) === startedAt(current) && run.id > current.id)
+    ) {
+      latest.set(run.name, run)
+    }
+  }
+  return [...latest.values()].sort((left, right) => left.name.localeCompare(right.name))
+}
+
+/**
+ * Says why a finished-or-not run measured nothing, or null when it measured.
+ * @param run The check run.
+ * @returns "still running", "cancelled", and so on, or null for a pass or failure.
+ */
+export function notMeasuredReason(run: GateCheckRun): string | null {
+  if (run.conclusion === null) return run.status === "queued" ? "queued, not started" : "still running"
+  if (GATE_PASS_CONCLUSIONS.has(run.conclusion) || run.conclusion === "failure") return null
+  switch (run.conclusion) {
+    case "cancelled":
+      return "cancelled"
+    case "skipped":
+      return "skipped"
+    case "timed_out":
+      return "timed out before it finished"
+    default:
+      return `ended ${run.conclusion} without a result`
+  }
+}
+
+/** Review verdicts the gate assessment accepts and returns. */
+export const QUALITY_GATE_VERDICTS = [
+  "APPROVE",
+  "APPROVE WITH ADVISORIES",
+  "REQUEST CHANGES",
+  "INCONCLUSIVE",
+  "UNAVAILABLE",
+] as const
+
+/** A review verdict as /uf.review-pr names it. */
+export type QualityGateVerdict = (typeof QUALITY_GATE_VERDICTS)[number]
+
+/**
+ * consolidate_dispatch's review_verdict names (council_decision) and the
+ * command verdicts they stand for, so the command passes either one.
+ */
+const COUNCIL_DECISION_VERDICTS: Readonly<Record<string, QualityGateVerdict>> = {
+  APPROVED: "APPROVE",
+  ESCALATED: "APPROVE WITH ADVISORIES",
+  CHANGES_REQUESTED: "REQUEST CHANGES",
+  APPROVE_WITH_ADVISORIES: "APPROVE WITH ADVISORIES",
+  REQUEST_CHANGES: "REQUEST CHANGES",
+}
+
+/** Every verdict name assess_quality_gates accepts, in both vocabularies. */
+const QUALITY_GATE_VERDICT_INPUTS = [
+  ...QUALITY_GATE_VERDICTS,
+  "APPROVED",
+  "ESCALATED",
+  "CHANGES_REQUESTED",
+  "APPROVE_WITH_ADVISORIES",
+  "REQUEST_CHANGES",
+] as const
+
+/**
+ * Names a verdict in the command's vocabulary.
+ * @param value An accepted verdict name.
+ * @returns The command verdict it stands for.
+ */
+function normalizeGateVerdict(value: (typeof QUALITY_GATE_VERDICT_INPUTS)[number]): QualityGateVerdict {
+  return COUNCIL_DECISION_VERDICTS[value] ?? (value as QualityGateVerdict)
+}
+
+/**
+ * Applies gate results to the review verdict. A blocking gate turns an
+ * approval into REQUEST CHANGES; nothing loosens a verdict.
+ * @param verdict The council or light-check verdict.
+ * @param gates The assessed gates.
+ * @returns The verdict to post.
+ */
+export function applyQualityGates(verdict: QualityGateVerdict, gates: readonly QualityGateResult[]): QualityGateVerdict {
+  const approving = verdict === "APPROVE" || verdict === "APPROVE WITH ADVISORIES"
+  return approving && gates.some((gate) => gate.blocking) ? "REQUEST CHANGES" : verdict
+}
+
+/**
+ * Renders the review section listing every gate and the Gaze report state.
+ * @param gates The assessed gates.
+ * @param headSha The PR head SHA.
+ * @param gazeNote A line on the Gaze report, or null.
+ * @param inputVerdict The verdict before the gates.
+ * @param verdict The verdict after the gates.
+ * @returns Markdown for the terminal report and the posted review body.
+ */
+export function renderQualityGateSection(
+  gates: readonly QualityGateResult[],
+  headSha: string,
+  gazeNote: string | null,
+  inputVerdict: QualityGateVerdict,
+  verdict: QualityGateVerdict,
+): string {
+  const short = headSha.slice(0, 7)
+  const lines = ["### Quality Gates", ""]
+  for (const gate of gates) {
+    const label = gate.check === null ? gate.gate : `${gate.gate} (${gate.check})`
+    switch (gate.state) {
+      case "passed":
+        lines.push(`- ${label}: passed on head ${short}.`)
+        break
+      case "failed":
+        lines.push(`- ${label}: **failed on head ${short}, blocks approval**: ${gate.detail}.`)
+        break
+      case "failed_not_worse":
+        lines.push(
+          `- ${label}: failed on head ${short}, but the limit was already broken on the base and this PR ` +
+            `is no worse, so it does not block: ${gate.detail}.`,
+        )
+        break
+      case "not_measured":
+        lines.push(`- ${label}: not measured on head ${short} (${gate.detail}); this is not a pass.`)
+        break
+    }
+  }
+  if (gazeNote !== null) lines.push(`- Gaze report: ${gazeNote}`)
+  if (verdict !== inputVerdict) {
+    lines.push(
+      "",
+      `A quality gate fails on the head, so the verdict is ${verdict} whatever the council or a persona ` +
+        `concluded (it was ${inputVerdict}).`,
+    )
+  }
+  return lines.join("\n")
+}
+
+const AssessQualityGatesInputSchema = z
+  .object({
+    pr_number: z.number().int().min(1).max(999_999).describe("PR number frozen in Step 2."),
+    head_sha: z
+      .string()
+      .regex(/^[0-9a-fA-F]{40}$/, "head_sha must be a 40-character hex SHA")
+      .describe("PR head SHA frozen in Step 2."),
+    base_sha: z
+      .string()
+      .regex(/^[0-9a-fA-F]{40}$/, "base_sha must be a 40-character hex SHA")
+      .describe("PR base SHA frozen in Step 2."),
+    verdict: z.enum(QUALITY_GATE_VERDICT_INPUTS).describe(
+      "The council or light-check verdict before the gates: a command verdict (APPROVE, APPROVE WITH ADVISORIES, " +
+        "REQUEST CHANGES, INCONCLUSIVE, UNAVAILABLE) or consolidate_dispatch's review_verdict (APPROVED, ESCALATED, " +
+        "CHANGES_REQUESTED, INCONCLUSIVE, UNAVAILABLE).",
+    ),
+  })
+  .strict()
+
+/** I/O the gate assessment needs; injectable for tests. */
+export interface QualityGateDependencies {
+  readonly planner: PlannerDependencies
+  readonly gazeStore: GazeReportStore
+  readonly listCheckRuns: (repository: string, sha: string) => Promise<GateCheckRun[]>
+  readonly readJobLog: (repository: string, jobId: number) => Promise<string>
+  readonly resolveRepository: (prNumber: number) => Promise<string>
+}
+
+/** Result of assess_quality_gates. */
+export interface AssessQualityGatesResult {
+  readonly status: "ok" | "error"
+  readonly verdict: QualityGateVerdict
+  readonly input_verdict: QualityGateVerdict
+  readonly config_source: string | null
+  readonly gates: readonly QualityGateResult[]
+  readonly blocking: readonly string[]
+  readonly not_measured: readonly string[]
+  readonly review_section: string
+  readonly message?: string
+}
+
+/**
+ * Assesses the configured gates on the PR head and applies them to the
+ * verdict. When the gates cannot be read at all, an approving verdict
+ * becomes INCONCLUSIVE: an unread gate never lets an approval through.
+ * @param rawInput Tool arguments.
+ * @param deps I/O dependencies.
+ * @returns The gated verdict, every gate, and the rendered section.
+ */
+export async function assessQualityGates(rawInput: unknown, deps: QualityGateDependencies): Promise<AssessQualityGatesResult> {
+  const parsed = AssessQualityGatesInputSchema.safeParse(rawInput)
+  if (!parsed.success) {
+    return failedAssessment("INCONCLUSIVE", `Invalid input: ${formatValidationError(parsed.error)}`, null)
+  }
+  const input = { ...parsed.data, verdict: normalizeGateVerdict(parsed.data.verdict) }
+  const headSha = input.head_sha.toLowerCase()
+  const baseSha = input.base_sha.toLowerCase()
+  const loaded = await loadQualityGates(deps.planner)
+  if ("error" in loaded) return failedAssessment(input.verdict, loaded.error, null)
+
+  let repository: string
+  let headRuns: GateCheckRun[]
+  try {
+    repository = await deps.resolveRepository(input.pr_number)
+    headRuns = await deps.listCheckRuns(repository, headSha)
+  } catch (error: unknown) {
+    return failedAssessment(
+      input.verdict,
+      `check runs for head ${headSha} could not be listed: ${error instanceof Error ? error.message : String(error)}`,
+      loaded.source,
+    )
+  }
+
+  let baseRuns: GateCheckRun[] | null = null
+  const loadBaseRuns = async (): Promise<GateCheckRun[]> => {
+    if (baseRuns === null) {
+      try {
+        baseRuns = await deps.listCheckRuns(repository, baseSha)
+      } catch {
+        baseRuns = []
+      }
+    }
+    return baseRuns
+  }
+  const readLog = async (jobId: number): Promise<string | null> => {
+    try {
+      return await deps.readJobLog(repository, jobId)
+    } catch {
+      return null
+    }
+  }
+
+  const gates: QualityGateResult[] = []
+  for (const gate of loaded.gates) {
+    const runs = latestGateRuns(headRuns, headSha, gate.checks)
+    if (runs.length === 0) {
+      gates.push({
+        gate: gate.name,
+        kind: gate.kind,
+        check: null,
+        check_run_id: null,
+        conclusion: null,
+        state: "not_measured",
+        blocking: false,
+        detail: "no check run on the head",
+      })
+      continue
+    }
+    for (const run of runs) {
+      gates.push(await assessGateRun(gate, run, { baseSha, loadBaseRuns, readLog }))
+    }
+  }
+
+  const verdict = applyQualityGates(input.verdict, gates)
+  const kept = deps.gazeStore.lookup(input.pr_number, headSha)
+  const gazeNote =
+    kept === undefined
+      ? null
+      : kept.available
+        ? `read from check run ${kept.provenance.run_id ?? "unknown"} (conclusion ${kept.provenance.conclusion ?? "unknown"}).`
+        : kept.gaze_unavailable_note
+  return {
+    status: "ok",
+    verdict,
+    input_verdict: input.verdict,
+    config_source: loaded.source,
+    gates,
+    blocking: gates.filter((gate) => gate.blocking).map((gate) => gate.check ?? gate.gate),
+    not_measured: gates.filter((gate) => gate.state === "not_measured").map((gate) => gate.check ?? gate.gate),
+    review_section: renderQualityGateSection(gates, headSha, gazeNote, input.verdict, verdict),
+  }
+}
+
+/**
+ * Builds the fail-closed result: an approving verdict becomes INCONCLUSIVE.
+ * @param verdict The verdict before the gates.
+ * @param message Why the gates could not be read.
+ * @param configSource Where the gate configuration came from, if known.
+ * @returns An error result that never approves.
+ */
+function failedAssessment(
+  verdict: QualityGateVerdict,
+  message: string,
+  configSource: string | null,
+): AssessQualityGatesResult {
+  const gated: QualityGateVerdict = verdict === "APPROVE" || verdict === "APPROVE WITH ADVISORIES" ? "INCONCLUSIVE" : verdict
+  return {
+    status: "error",
+    verdict: gated,
+    input_verdict: verdict,
+    config_source: configSource,
+    gates: [],
+    blocking: [],
+    not_measured: [],
+    review_section: [
+      "### Quality Gates",
+      "",
+      `- Quality gates were not measured: ${message}. This is not a pass.`,
+    ].join("\n"),
+    message,
+  }
+}
+
+/**
+ * Assesses one gate check run on the head.
+ * @param gate The gate configuration.
+ * @param run The latest head run for one matching check name.
+ * @param io Base-run listing and job-log reading.
+ * @returns The gate result.
+ */
+async function assessGateRun(
+  gate: QualityGateConfig,
+  run: GateCheckRun,
+  io: {
+    readonly baseSha: string
+    readonly loadBaseRuns: () => Promise<GateCheckRun[]>
+    readonly readLog: (jobId: number) => Promise<string | null>
+  },
+): Promise<QualityGateResult> {
+  const base = { gate: gate.name, kind: gate.kind, check: run.name, check_run_id: run.id, conclusion: run.conclusion }
+  const reason = notMeasuredReason(run)
+  if (reason !== null) return { ...base, state: "not_measured", blocking: false, detail: reason }
+  if (run.conclusion !== "failure") return { ...base, state: "passed", blocking: false, detail: "passed" }
+  if (gate.kind !== "gaze") {
+    return {
+      ...base,
+      state: "failed",
+      blocking: true,
+      detail: "the check failed and its output gives no per-PR comparison, so the base cannot excuse it",
+    }
+  }
+  const headLog = await io.readLog(run.id)
+  if (headLog === null) {
+    return { ...base, state: "failed", blocking: true, detail: "the check failed and its log could not be read" }
+  }
+  const head = parseGazeThresholds(headLog)
+  const baseRun = latestGateRuns(await io.loadBaseRuns(), io.baseSha, [run.name]).find((entry) => entry.name === run.name)
+  let baseResults: readonly GazeThresholdResult[] | null = null
+  if (baseRun !== undefined && notMeasuredReason(baseRun) === null) {
+    const baseLog = await io.readLog(baseRun.id)
+    if (baseLog !== null) baseResults = parseGazeThresholds(baseLog).results
+  }
+  const comparison = compareGazeThresholds(head.results, baseResults, head.changeGateFailed)
+  return comparison.noWorse
+    ? { ...base, state: "failed_not_worse", blocking: false, detail: comparison.detail }
+    : { ...base, state: "failed", blocking: true, detail: comparison.detail }
+}
+
+/**
+ * Lists a commit's check runs through gh (every page, every re-run).
+ * @param repository The base repository slug.
+ * @param sha The commit SHA.
+ * @returns The check runs.
+ */
+async function listGateCheckRuns(repository: string, sha: string): Promise<GateCheckRun[]> {
+  const raw = await runGhCommand(
+    [
+      "api",
+      `repos/${repository}/commits/${sha}/check-runs`,
+      "--paginate",
+      "--slurp",
+      "-X",
+      "GET",
+      "-f",
+      "filter=all",
+      "-f",
+      "per_page=100",
+    ],
+    GAZE_GH_API_TIMEOUT_MS,
+  )
+  const pages = flattenPages(raw)
+  if (pages === null) throw new Error("gh api check-runs stdout was not a JSON array of pages")
+  const runs: GateCheckRun[] = []
+  let wellFormed = 0
+  for (const page of pages) {
+    const entry = (page ?? {}) as { check_runs?: unknown }
+    if (!Array.isArray(entry.check_runs)) continue
+    wellFormed++
+    for (const item of entry.check_runs) {
+      const run = (item ?? {}) as Partial<Record<keyof GateCheckRun, unknown>>
+      runs.push({
+        id: typeof run.id === "number" ? run.id : 0,
+        name: typeof run.name === "string" ? run.name : "",
+        head_sha: typeof run.head_sha === "string" ? run.head_sha : "",
+        status: typeof run.status === "string" ? run.status : null,
+        conclusion: typeof run.conclusion === "string" ? run.conclusion : null,
+        started_at: typeof run.started_at === "string" ? run.started_at : null,
+      })
+    }
+  }
+  if (wellFormed === 0) throw new Error("gh api check-runs response carried no check_runs array")
+  return runs
+}
+
+/**
+ * Resolves a PR's base repository slug through gh.
+ * @param prNumber The PR number.
+ * @returns The owner/repo slug.
+ */
+async function resolvePrRepository(prNumber: number): Promise<string> {
+  const prologueError = await ensureGhAvailable()
+  if (prologueError !== null) throw new Error(`${prologueError.code}: ${prologueError.message}`)
+  const meta = JSON.parse(await runGhCommand(["pr", "view", String(prNumber), "--json", "url"])) as { url?: string }
+  const repository = deriveBaseRepository(meta.url ?? "")
+  if (repository === null) throw new Error(`PR #${prNumber} returned no repository`)
+  return repository
+}
+
+/**
+ * Creates the assess_quality_gates OpenCode tool.
+ * @param deps I/O dependencies.
+ * @returns The tool definition.
+ */
+function createAssessQualityGatesTool(deps: QualityGateDependencies): ReturnType<typeof tool> {
+  return tool({
+    description:
+      "Apply the PR's quality gates (Gaze, vibe-check, or the checks named in .uf/quality-gates.yaml) to the " +
+      "review verdict. A gate failing on the head turns APPROVE or APPROVE WITH ADVISORIES into REQUEST CHANGES, " +
+      "unless the gate is Gaze and its own threshold lines show a whole-repo limit the base already broke with " +
+      "the head no worse. A gate that is missing, running, cancelled or skipped is reported as not measured, " +
+      "never as a pass. The tool only tightens a verdict. Returns {status, verdict, input_verdict, gates, " +
+      "blocking, not_measured, review_section}; post the returned verdict and include review_section verbatim. " +
+      "When the gates cannot be read, an approving verdict becomes INCONCLUSIVE.",
+    args: AssessQualityGatesInputSchema.shape,
+    async execute(args): Promise<{ readonly output: string }> {
+      return { output: JSON.stringify(await assessQualityGates(args, deps), null, 2) }
+    },
+  })
+}
+
+/**
+ * Production I/O for assess_quality_gates.
+ * @param planner Repository file access.
+ * @param gazeStore The plugin's Gaze report store.
+ * @returns gh-backed dependencies.
+ */
+function createQualityGateDependencies(planner: PlannerDependencies, gazeStore: GazeReportStore): QualityGateDependencies {
+  return {
+    planner,
+    gazeStore,
+    listCheckRuns: listGateCheckRuns,
+    readJobLog: (repository, jobId) =>
+      runGhCommand(
+        ["api", `repos/${repository}/actions/jobs/${jobId}/logs`, "--allow-escape-sequences"],
+        GAZE_GH_API_TIMEOUT_MS,
+      ),
+    resolveRepository: resolvePrRepository,
+  }
 }
 
 /** Auto-discovered OpenCode policy plugin for deterministic review planning and finalization. */
@@ -13040,6 +13903,9 @@ export const ReviewDispatchPlugin = {
         readFile(resolve(projectRoot, relativePath), "utf8"),
       parseYaml: createBunYamlParser(),
     }
+    // Issue #1793: one Gaze report store per plugin instance, shared by the
+    // fetch tool, the dispatch, and the quality gate assessment.
+    const gazeStore = createGazeReportStore()
     return {
       tool: {
         build_review_prompts: createBuildReviewPromptsTool(projectRoot),
@@ -13063,6 +13929,7 @@ export const ReviewDispatchPlugin = {
           { plannerDependencies: dependencies, client, directory: projectRoot },
           createSiblingAcquisitionDependencies(projectRoot, createBunYamlParser()),
           projectRoot,
+          gazeStore,
         ),
         dispatch_status: createDispatchStatusTool(),
         read_assessment_fields: createReadAssessmentFieldsTool(),
@@ -13079,7 +13946,8 @@ export const ReviewDispatchPlugin = {
         render_review_findings: createRenderReviewFindingsTool(),
         write_review_result: createWriteReviewResultTool(projectRoot),
         fetch_failed_run_logs: createFetchFailedRunLogsTool(),
-        fetch_gaze_ci_report: createFetchGazeCiReportTool(),
+        fetch_gaze_ci_report: createFetchGazeCiReportTool(gazeStore),
+        assess_quality_gates: createAssessQualityGatesTool(createQualityGateDependencies(dependencies, gazeStore)),
         capture_review_diff: createCaptureReviewDiffTool(createReviewDiffDependencies(projectRoot)),
       },
     }

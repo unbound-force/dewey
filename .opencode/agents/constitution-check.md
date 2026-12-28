@@ -9,7 +9,7 @@ tools:
   bash: false
   webfetch: false
 ---
-<!-- scaffolded by uf v0.17.0 -->
+<!-- scaffolded by uf vdev -->
 
 # Constitution Alignment Checker
 

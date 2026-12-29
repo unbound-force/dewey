@@ -189,12 +189,39 @@ const TitleSchema = z.string().max(MAX_TITLE_CHARS).refine((value) => value.trim
   message: "must not be blank",
 })
 
+/**
+ * What a filed issue's hidden `uf-finding` marker records about the
+ * finding (finding-action-verdict D8, FAV-FR-009). Every field is
+ * optional: the marker carries the PR plus whatever the caller knows.
+ */
+export const FindingMarkerSchema = z
+  .object({
+    severity: z.enum(["CRITICAL", "HIGH", "MEDIUM", "LOW"]).optional().describe("The finding's severity label"),
+    reviewer: z
+      .string()
+      .min(1)
+      .max(128)
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "expected an agent name such as divisor-guard")
+      .optional()
+      .describe("The reviewer that raised the finding, such as divisor-guard"),
+    file: z.string().min(1).max(1024).optional().describe("The finding's file path"),
+    action: z.enum(["act-now", "defer", "dont-act"]).optional().describe("The finding's action verdict"),
+    effort: z.enum(["S", "M", "L"]).optional().describe("The finding's effort size"),
+  })
+  .strict()
+
+/** Marker fields after validation. */
+export type FindingMarker = z.infer<typeof FindingMarkerSchema>
+
 /** Issue payload for a FILE item: the finding's title and body. */
 export const IssuePayloadSchema = z
   .object({
     title: TitleSchema.describe("Issue title: the finding summary"),
     body: BodySchema.describe(
       "Issue body: the finding, its severity, file:line, and a link to the review comment",
+    ),
+    finding: FindingMarkerSchema.optional().describe(
+      "The finding's severity, reviewer, file, action and effort; the tool appends them to the body as a hidden uf-finding marker",
     ),
   })
   .strict()
@@ -275,6 +302,9 @@ export const FileFeedbackIssueInputSchema = z
     comment_id: CommentIdSchema.describe("REST id of the comment that raised the finding (the cache key)"),
     title: TitleSchema.describe("Issue title"),
     body: BodySchema.describe("Issue body"),
+    finding: FindingMarkerSchema.optional().describe(
+      "The finding's severity, reviewer, file, action and effort; the tool appends them to the body as a hidden uf-finding marker",
+    ),
   })
   .strict()
 
@@ -733,6 +763,64 @@ export interface FeedbackReplyDeps {
    * same branch-keyed state path the `clear_progress` tool uses.
    */
   readonly clearProgress?: () => void
+  /**
+   * The label to add to issues filed for feedback findings, or null for
+   * none (finding-action-verdict D8): `feedback.issue_label` in
+   * `.uf/config.yaml`. Read at filing time; unset means no label.
+   */
+  readonly issueLabel?: () => string | null
+}
+
+/**
+ * The hidden marker a filed feedback issue ends with
+ * (finding-action-verdict D8, FAV-FR-009):
+ * `<!-- uf-finding: {"pr":N,"severity":…,…} -->`, keys in a fixed order
+ * and only those given. `<`, `>` and `&` are JSON-escaped so no value can
+ * close the comment.
+ */
+export function findingMarker(prNumber: number, finding: FindingMarker): string {
+  const fields: Record<string, string | number> = { pr: prNumber }
+  for (const key of ["severity", "reviewer", "file", "action", "effort"] as const) {
+    const value = finding[key]
+    if (value !== undefined) fields[key] = value
+  }
+  const json = JSON.stringify(fields).replace(/[<>&]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`)
+  return `<!-- uf-finding: ${json} -->`
+}
+
+/** The issue body as filed: the composed body, then the marker when the finding is given. */
+export function feedbackIssueBody(prNumber: number, body: string, finding: FindingMarker | undefined): string {
+  return finding === undefined ? body : `${body.trimEnd()}\n\n${findingMarker(prNumber, finding)}`
+}
+
+/** Longest label `gh issue create --label` gets from config; commas would split it. */
+const ISSUE_LABEL_PATTERN = /^[^,\n]{1,50}$/
+
+/**
+ * Read `feedback.issue_label` from `<cwd>/.uf/config.yaml`
+ * (finding-action-verdict D8). Returns null when the file, the key or a
+ * YAML parser is missing, when the file does not parse, or when the value
+ * is not a usable label: filing never fails over the label.
+ */
+export function readFeedbackIssueLabel(cwd: string, parseYaml: ((text: string) => unknown) | null): string | null {
+  if (parseYaml === null) return null
+  let text: string
+  try {
+    text = readFileSync(join(cwd, ".uf", "config.yaml"), "utf8")
+  } catch {
+    return null
+  }
+  let doc: unknown
+  try {
+    doc = parseYaml(text)
+  } catch {
+    return null
+  }
+  const feedback = typeof doc === "object" && doc !== null ? (doc as Record<string, unknown>).feedback : undefined
+  const label = typeof feedback === "object" && feedback !== null ? (feedback as Record<string, unknown>).issue_label : undefined
+  if (typeof label !== "string") return null
+  const trimmed = label.trim()
+  return ISSUE_LABEL_PATTERN.test(trimmed) ? trimmed : null
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,13 +1645,15 @@ function createIssue(
   repo: string,
   title: string,
   body: string,
+  label: string | null = null,
 ): { number: number; url: string; attempts: number } {
+  const labelArgs = label === null ? [] : ["--label", label]
   let last: FeedbackError = { code: "api_error", message: "gh issue create did not run", retryable: false }
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let output: string
     try {
       output = withTempFile("issue-body.md", body, (bodyPath) =>
-        deps.gh(["issue", "create", "--repo", repo, "--title", title, "--body-file", bodyPath], deps.cwd),
+        deps.gh(["issue", "create", "--repo", repo, "--title", title, "--body-file", bodyPath, ...labelArgs], deps.cwd),
       )
     } catch (err: unknown) {
       last = classifyGhError(err)
@@ -1797,7 +1887,13 @@ export function fileFeedbackIssue(input: FileFeedbackIssueInput, deps: FeedbackR
       attempts: 0,
     }
   }
-  const created = createIssue(deps, repo, input.title, input.body)
+  const created = createIssue(
+    deps,
+    repo,
+    input.title,
+    feedbackIssueBody(input.pr_number, input.body, input.finding),
+    deps.issueLabel?.() ?? null,
+  )
   const record =
     state.replies[key] ??
     newRecord({ comment_kind: input.comment_kind, comment_id: input.comment_id, decision: "file" }, now)
@@ -1917,7 +2013,13 @@ export function postFeedbackReplies(input: PostFeedbackRepliesInput, deps: Feedb
 
     if (item.decision === "file" && cachedIssue === null && item.issue !== undefined) {
       try {
-        const created = createIssue(deps, repo, item.issue.title, item.issue.body)
+        const created = createIssue(
+          deps,
+          repo,
+          item.issue.title,
+          feedbackIssueBody(input.pr_number, item.issue.body, item.issue.finding),
+          deps.issueLabel?.() ?? null,
+        )
         record.issue_number = created.number
         record.issue_url = created.url
         record.updated_at = clock().toISOString()

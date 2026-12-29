@@ -205,9 +205,15 @@ For each finding, provide:
 **Constraint**: Which behavioral constraint is violated (Intent Drift, Zero-Waste, Constitution Alignment, Neighborhood Rule)
 **Description**: What drifted and why it matters to the user
 **Recommendation**: How to realign with the original intent
+**Action**: `act-now`, `defer` or `dont-act`, its effort (`S`, `M` or `L`), and a one-line reason naming the context that decided it
 ```
 
 Severity levels: CRITICAL, HIGH, MEDIUM, LOW (per `.opencode/uf/packs/severity.md`)
+
+Action verdicts and effort sizes are defined in
+`.opencode/uf/packs/action.md`; submit them as `action`,
+`value_reason` and `effort` with each finding. The action never
+changes your verdict.
 
 ## Decision Criteria
 

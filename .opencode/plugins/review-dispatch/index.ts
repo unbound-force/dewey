@@ -122,7 +122,7 @@ const MATRIX_PATH = ".uf/review-matrix.yaml"
 const MATRIX_OVERRIDE_PATH = ".uf/review-matrix.override.yaml"
 const MANIFEST_PATH = ".uf/reviewer-capabilities.yaml"
 const PLAN_VERSION = 1
-const REVIEW_DISPATCH_SCHEMA_VERSION = "1.0.0"
+const REVIEW_DISPATCH_SCHEMA_VERSION = "1.1.0"
 const REVIEW_VERDICT_SCHEMA_VERSION = "2.0.0"
 const REVIEW_DISPATCH_FAILURE_SCHEMA_VERSION = "1.0.0"
 // Distinct from REVIEW_DISPATCH_ARTIFACT_TYPE ("review-dispatch") so
@@ -628,7 +628,50 @@ const RunErrorSchema = z
     retryable: z.boolean(),
   })
   .strict()
-const RunFindingSchema = z
+/**
+ * Finding action verdict (finding-action-verdict D1, FAV-FR-001):
+ * whether acting on a finding is worth its cost in context. Defined in
+ * `.opencode/uf/packs/action.md`; never consulted by the merge verdict.
+ */
+const FINDING_ACTION_VALUES = ["act-now", "defer", "dont-act"] as const
+const FINDING_EFFORT_VALUES = ["S", "M", "L"] as const
+const FindingActionSchema = z.enum(FINDING_ACTION_VALUES)
+const FindingEffortSchema = z.enum(FINDING_EFFORT_VALUES)
+const ValueReasonSchema = z.string().trim().min(1).max(200)
+/** Urgency order for merging duplicate verdicts (design D5): higher wins. */
+const ACTION_RANK: Record<string, number> = { "dont-act": 1, defer: 2, "act-now": 3 }
+const EFFORT_RANK: Record<string, number> = { S: 1, M: 2, L: 3 }
+
+/**
+ * Severity floors on the verdict (finding-action-verdict D2,
+ * FAV-FR-002): a CRITICAL finding MUST be act-now and a HIGH finding
+ * MUST NOT be dont-act. Applies only when the finding has an action,
+ * so 1.0.0-shaped findings stay valid.
+ */
+function refineSeverityFloors(
+  finding: { readonly severity: string; readonly action?: string | undefined },
+  ctx: z.RefinementCtx,
+): void {
+  if (finding.action === undefined) {
+    return
+  }
+  if (finding.severity === "CRITICAL" && finding.action !== "act-now") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["action"],
+      message: "severity floor: a CRITICAL finding's action must be act-now (see .opencode/uf/packs/action.md)",
+    })
+  }
+  if (finding.severity === "HIGH" && finding.action === "dont-act") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["action"],
+      message: "severity floor: a HIGH finding's action must not be dont-act (see .opencode/uf/packs/action.md)",
+    })
+  }
+}
+
+const RunFindingBaseSchema = z
   .object({
     severity: SeveritySchema,
     category: z.string().min(1).max(128),
@@ -636,8 +679,14 @@ const RunFindingSchema = z
     root_cause: z.string().min(1).max(4096),
     file: z.string().min(1).max(1024).nullable(),
     line: z.number().int().positive().nullable(),
+    // Optional in the artifact (design D3): findings from older plugins
+    // and runs carry no verdict. The submit tool requires all three.
+    action: FindingActionSchema.optional(),
+    value_reason: ValueReasonSchema.optional(),
+    effort: FindingEffortSchema.optional(),
   })
   .strict()
+const RunFindingSchema = RunFindingBaseSchema.superRefine(refineSeverityFloors)
 const DispatchRunSchema = z
   .object({
     run_id: UUIDSchema,
@@ -677,9 +726,11 @@ const FinalizationRunSchema = z.preprocess((value) => {
   return rest
 }, DispatchRunSchema)
 
-const ConsolidatedFindingSchema = RunFindingSchema.extend({
+const ConsolidatedFindingSchema = RunFindingBaseSchema.extend({
   run_ids: uniqueArray(UUIDSchema, 64).min(1),
-}).strict()
+})
+  .strict()
+  .superRefine(refineSeverityFloors)
 const AdvisorySchema = z
   .object({
     severity: SeveritySchema,
@@ -1154,7 +1205,7 @@ export interface ReviewDispatchEnvelope {
   readonly version: "1.0.0"
   readonly timestamp: string
   readonly artifact_type: "review-dispatch"
-  readonly schema_version: "1.0.0"
+  readonly schema_version: "1.1.0"
   readonly context: {
     readonly branch: string
     readonly commit: string
@@ -4547,13 +4598,30 @@ export async function dispatchAgentRun(
 
 // ── submit_review_findings ───────────────────────────────────
 
+/**
+ * A finding as a reviewer submits it: the artifact shape with the
+ * action verdict required (finding-action-verdict D3, FAV-FR-001) and
+ * the severity floors enforced (D2, FAV-FR-002).
+ */
+const SubmittedFindingSchema = RunFindingBaseSchema.extend({
+  action: FindingActionSchema,
+  value_reason: ValueReasonSchema,
+  effort: FindingEffortSchema,
+})
+  .strict()
+  .superRefine(refineSeverityFloors)
+
 const SubmitReviewFindingsInputSchema = z
   .object({
     findings: z
-      .array(RunFindingSchema)
+      .array(SubmittedFindingSchema)
       .min(1)
       .max(512)
-      .describe("Array of review findings with severity, category, description, root_cause, file, and line."),
+      .describe(
+        "Array of review findings with severity, category, description, root_cause, file, line, " +
+          "action (act-now, defer or dont-act), value_reason (one line, at most 200 characters) " +
+          "and effort (S, M or L).",
+      ),
   })
   .strict()
 
@@ -4708,8 +4776,41 @@ function normalizeFile(file: string | null): string {
 }
 
 /**
+ * Merge a duplicate's action verdict into the kept finding (design D5,
+ * FAV-FR-005): the most urgent action wins and brings its value_reason;
+ * the largest effort wins independently. A finding without a verdict
+ * never displaces one that has it.
+ */
+function mergeActionVerdict(
+  kept: z.infer<typeof RunFindingSchema>,
+  other: z.infer<typeof RunFindingSchema>,
+): z.infer<typeof RunFindingSchema> {
+  const merged = { ...kept }
+  if ((ACTION_RANK[other.action ?? ""] ?? 0) > (ACTION_RANK[merged.action ?? ""] ?? 0)) {
+    merged.action = other.action
+    merged.value_reason = other.value_reason
+  }
+  if ((EFFORT_RANK[other.effort ?? ""] ?? 0) > (EFFORT_RANK[merged.effort ?? ""] ?? 0)) {
+    merged.effort = other.effort
+  }
+  // Only reachable when a verdict-less (pre-1.1.0) finding outranks a
+  // duplicate that has one: never let the borrowed action break the
+  // kept severity's floor; drop it instead of inventing one.
+  const breaksFloor =
+    merged.action !== undefined &&
+    ((merged.severity === "CRITICAL" && merged.action !== "act-now") ||
+      (merged.severity === "HIGH" && merged.action === "dont-act"))
+  if (breaksFloor) {
+    delete merged.action
+    delete merged.value_reason
+  }
+  return merged
+}
+
+/**
  * Deduplicate findings across all runs by normalized file + root_cause.
- * When duplicates exist, keep the highest severity and merge run_ids.
+ * When duplicates exist, keep the highest severity and merge run_ids;
+ * the action verdict merges separately (mergeActionVerdict).
  */
 function deduplicateFindings(
   runs: readonly PersistedRunData[],
@@ -4726,7 +4827,9 @@ function deduplicateFindings(
       if (existing !== undefined) {
         existing.run_ids.add(run.run_id)
         if ((SEVERITY_RANK[finding.severity] ?? 0) > (SEVERITY_RANK[existing.finding.severity] ?? 0)) {
-          existing.finding = { ...finding }
+          existing.finding = mergeActionVerdict({ ...finding }, existing.finding)
+        } else {
+          existing.finding = mergeActionVerdict(existing.finding, finding)
         }
       } else {
         groups.set(key, { finding: { ...finding }, run_ids: new Set([run.run_id]) })
@@ -6779,6 +6882,9 @@ You MUST structure your response as follows:
    - \`root_cause\`: Why it is an issue
    - \`file\`: The file path (or null for cross-cutting findings)
    - \`line\`: The line number (or null for file-level findings)
+   - \`action\`: One of act-now, defer, dont-act: whether acting on the finding is worth its cost in this change's context, as defined in \`.opencode/uf/packs/action.md\`. A CRITICAL finding MUST be act-now; a HIGH finding MUST NOT be dont-act. The action never changes your verdict.
+   - \`value_reason\`: One line, at most 200 characters, naming the context that decided the action
+   - \`effort\`: One of S, M, L: the cost of the recommended fix
 
 2. **Lesson Proposals** (optional): Use the \`submit_lesson_proposal\` tool to submit insights, patterns, or gotchas discovered during the review. Each proposal needs:
    - \`information\`: The learning text
@@ -11746,8 +11852,20 @@ const ReviewFindingInputSchema = z
     title: z.string().min(1).max(2000),
     change: z.string().min(1).max(20_000),
     check: z.string().min(1).max(20_000),
+    // The finding's action verdict (finding-action-verdict D6,
+    // FAV-FR-007): all three or none, under the severity floors.
+    action: FindingActionSchema.optional(),
+    value_reason: ValueReasonSchema.optional(),
+    effort: FindingEffortSchema.optional(),
   })
   .strict()
+  .superRefine((finding, ctx) => {
+    const present = [finding.action, finding.value_reason, finding.effort].filter((value) => value !== undefined).length
+    if (present !== 0 && present !== 3) {
+      ctx.addIssue({ code: "custom", path: ["action"], message: "action, value_reason and effort go together: give all three or none" })
+    }
+    refineSeverityFloors(finding, ctx)
+  })
 
 const RenderReviewFindingsInputSchema = z
   .object({
@@ -11766,6 +11884,9 @@ export interface ReviewResultFinding {
   readonly title: string
   readonly change: string
   readonly check: string
+  readonly action?: (typeof FINDING_ACTION_VALUES)[number]
+  readonly value_reason?: string
+  readonly effort?: (typeof FINDING_EFFORT_VALUES)[number]
 }
 
 export interface RenderedReviewFindings {
@@ -11826,16 +11947,23 @@ export function renderReviewFindings(input: z.infer<typeof RenderReviewFindingsI
     title: oneLine(finding.title),
     change: stripCommentDelimiters(finding.change).trim(),
     check: stripCommentDelimiters(finding.check).trim(),
+    ...(finding.action === undefined || finding.value_reason === undefined || finding.effort === undefined
+      ? {}
+      : { action: finding.action, value_reason: oneLine(finding.value_reason), effort: finding.effort }),
   }))
   const markers: Record<string, string> = {}
   const entries = findings.map((finding, index) => {
     const marker = `<!-- uf-finding:${finding.id} -->`
     markers[finding.id] = marker
     const location = finding.file === null ? "" : `\`${finding.file}${finding.line === null ? "" : `:${finding.line}`}\` `
+    // The Action bullet follows Change and Check; the marker line is
+    // unchanged, so prior-finding parsing keeps working (design D6).
+    const action = finding.action === undefined ? [] : [`   - **Action:** ${finding.action} (${finding.effort}): ${finding.value_reason}`]
     return [
       `${index + 1}. **${finding.severity}** ${location}— ${finding.title} ${marker}`,
       `   - **Change:** ${indented(finding.change, "     ")}`,
       `   - **Check:** ${indented(finding.check, "     ")}`,
+      ...action,
     ].join("\n")
   })
   const current = new Set(findings.map((finding) => finding.id))
@@ -11857,7 +11985,7 @@ function createRenderReviewFindingsTool(): ReturnType<typeof tool> {
       "Assign stable ids to /uf.review-pr findings and render them as numbered review-body entries. A finding that " +
       "names a prior finding's id (from resolve_review_mode prior_findings) keeps it; every other finding gets the next " +
       "UF-<n> above finding_id_floor and the prior ids. Returns the findings with ids, ordered by severity; `body`, one " +
-      "numbered entry per finding (severity, file:line, title, change, check, and a hidden " +
+      "numbered entry per finding (severity, file:line, title, change, check, the action verdict when given, and a hidden " +
       "`<!-- uf-finding:<id> -->` marker); `markers`, per id, the marker to append to an inline comment; and " +
       "`resolved`, the prior ids no current finding carries. Rejects an id that is not a prior id or that two findings share.",
     args: {
@@ -11888,6 +12016,9 @@ const ReviewResultFindingSchema = z
     title: z.string(),
     change: z.string(),
     check: z.string(),
+    action: FindingActionSchema.optional(),
+    value_reason: z.string().optional(),
+    effort: FindingEffortSchema.optional(),
   })
   .strict()
 
@@ -13341,6 +13472,32 @@ export function parseGazeThresholds(logText: string): {
   return { results: [...byMetric.values()], changeGateFailed }
 }
 
+/** The Actions runner's own lines when it is stopped under a job, in order. */
+const RUNNER_SHUTDOWN_LINE = "##[error]The runner has received a shutdown signal."
+const RUNNER_SHUTDOWN_END = new Set([
+  "##[error]Process completed with exit code 143.",
+  "##[error]The operation was canceled.",
+])
+
+/**
+ * Whether a failed job's log shows its runner was shut down under it, so
+ * the check has a failure conclusion without a result. The last two error
+ * lines must be the shutdown and the end it causes: a step that failed on
+ * its own ends with its own exit code. A log without recognized threshold
+ * lines is not enough, since a gate can print its numbers in a form
+ * parseGazeThresholds does not read.
+ * @param logText The job log (untrusted data, only matched).
+ * @returns Whether the runner was shut down before the job finished.
+ */
+export function runnerWasShutDown(logText: string): boolean {
+  const errors = logText
+    .split("\n")
+    .map((line) => stripGazeLogTimestamp(line.replace(/\r$/, "")).trim())
+    .filter((line) => line.startsWith("##[error]"))
+  const [shutdown, end] = errors.slice(-2)
+  return shutdown !== undefined && end !== undefined && shutdown.startsWith(RUNNER_SHUTDOWN_LINE) && RUNNER_SHUTDOWN_END.has(end)
+}
+
 /** Head-vs-base verdict for a failing Gaze gate. */
 export interface GazeComparison {
   readonly noWorse: boolean
@@ -13765,6 +13922,12 @@ async function assessGateRun(
   const reason = notMeasuredReason(run)
   if (reason !== null) return { ...base, state: "not_measured", blocking: false, detail: reason }
   if (run.conclusion !== "failure") return { ...base, state: "passed", blocking: false, detail: "passed" }
+  const headLog = await io.readLog(run.id)
+  const head = parseGazeThresholds(headLog ?? "")
+  const reportedFailure = head.changeGateFailed || head.results.some((result) => !result.passed)
+  if (headLog !== null && !reportedFailure && runnerWasShutDown(headLog)) {
+    return { ...base, state: "not_measured", blocking: false, detail: "its runner was shut down before it finished" }
+  }
   if (gate.kind !== "gaze") {
     return {
       ...base,
@@ -13773,11 +13936,9 @@ async function assessGateRun(
       detail: "the check failed and its output gives no per-PR comparison, so the base cannot excuse it",
     }
   }
-  const headLog = await io.readLog(run.id)
   if (headLog === null) {
     return { ...base, state: "failed", blocking: true, detail: "the check failed and its log could not be read" }
   }
-  const head = parseGazeThresholds(headLog)
   const baseRun = latestGateRuns(await io.loadBaseRuns(), io.baseSha, [run.name]).find((entry) => entry.name === run.name)
   let baseResults: readonly GazeThresholdResult[] | null = null
   if (baseRun !== undefined && notMeasuredReason(baseRun) === null) {

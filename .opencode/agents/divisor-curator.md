@@ -259,9 +259,15 @@ For each finding, provide:
 **Constraint**: Documentation Completeness / Content Pipeline
 **Description**: What documentation is missing and why it matters
 **Recommendation**: What to update or what issue to file
+**Action**: `act-now`, `defer` or `dont-act`, its effort (`S`, `M` or `L`), and a one-line reason naming the context that decided it
 ```
 
 Severity levels: CRITICAL, HIGH, MEDIUM, LOW (per `.opencode/uf/packs/severity.md`)
+
+Action verdicts and effort sizes are defined in
+`.opencode/uf/packs/action.md`; submit them as `action`,
+`value_reason` and `effort` with each finding. The action never
+changes your verdict.
 
 ## Decision Criteria
 

@@ -76,6 +76,7 @@ import {
   postIssueComment,
   writeFeedbackTriageArtifact,
   type FeedbackReplyDeps,
+  readFeedbackIssueLabel,
 } from "../../lib/feedback-replies.js"
 import { createBunYamlParser, type YamlParser } from "../../lib/reviewer-manifest.js"
 import {
@@ -4269,6 +4270,17 @@ function feedbackReplyDeps(cwd: string): FeedbackReplyDeps {
       recordAutoCheckpoint(cwd, resolveKey(defaultGitExec, cwd), "uf.address-feedback", step, data),
     clearProgress: () =>
       deleteState(cwd, resolveKey(defaultGitExec, cwd), sanitizeSlug("uf.address-feedback")),
+    // feedback.issue_label (finding-action-verdict D8); no Bun YAML
+    // parser means no label, never a failed filing.
+    issueLabel: () => {
+      let parse: YamlParser | null
+      try {
+        parse = createBunYamlParser()
+      } catch {
+        parse = null
+      }
+      return readFeedbackIssueLabel(cwd, parse)
+    },
   }
 }
 

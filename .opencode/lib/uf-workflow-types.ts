@@ -63,9 +63,28 @@ export function failure(
 /** Git execution function signature for testability (args array, no shell). */
 export type GitExec = (args: string[], cwd: string) => string
 
+/**
+ * Output buffer for defaultGitExec. Node's execFileSync default is 1 MiB,
+ * which made branch diffs between 1 MiB and the review-diff cap
+ * (MAX_DIFF_BYTES, 8 MiB) die with ENOBUFS. Keep this above that cap.
+ */
+export const GIT_EXEC_MAX_BUFFER_BYTES = 16 * 1024 * 1024
+
 /** Default git executor using execFileSync (no shell interpolation). */
 export const defaultGitExec: GitExec = (args: string[], cwd: string): string =>
-  execFileSync("git", args, { cwd, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] }).trim()
+  execFileSync("git", args, {
+    cwd,
+    encoding: "utf-8",
+    stdio: ["pipe", "pipe", "pipe"],
+    maxBuffer: GIT_EXEC_MAX_BUFFER_BYTES,
+  }).trim()
+
+/** True when an exec error means the child's output overflowed maxBuffer. */
+export function isOutputBufferExceeded(error: unknown): boolean {
+  return (
+    typeof error === "object" && error !== null && (error as { code?: unknown }).code === "ENOBUFS"
+  )
+}
 
 /** Maximum slug length after sanitization. */
 const MAX_SLUG_LENGTH = 100

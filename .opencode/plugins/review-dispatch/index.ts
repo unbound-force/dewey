@@ -4,8 +4,13 @@ import { constants } from "node:fs"
 import { chmod, link, mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile, type FileHandle } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import { tool, type PluginInput, type PluginModule, type ToolContext } from "@opencode-ai/plugin"
+// v2 dual-entry import (port-review-dispatch-v1-v2 D1, UF-FR-013): the same
+// import pair invoke-agent (#1702), uf-finale (#1851), and uf-workflow
+// (#1852) already proved on main — v1 reads server(), v2 reads define+setup.
+import { Plugin as V2Plugin } from "@opencode/plugin"
 import { z } from "zod"
 
 import {
@@ -22,12 +27,47 @@ import {
   sanitizeInvocationError,
   StructuralHostModelError,
   validateTimeout,
-  type ExecutorDependencies,
   type InvocationProvenance,
   type InvokeAgentResult,
   type ModelIdentity,
 } from "../../lib/agent-executor.js"
-import { classifyGhFailure } from "../../lib/gh-error.js"
+// v2 executor twins (UF-FR-016, FR-009 step (b)): the runtime import is
+// v1-safe — agent-executor-v2.ts's only @opencode/plugin import is
+// type-only and erased at runtime, the same dual-import shape invoke-agent
+// already proved on main.
+import {
+  executeAgentSessionV2,
+  resolveHostModelV2,
+  type V2SessionDomain,
+} from "../../lib/agent-executor-v2.js"
+// Shared gh-CLI subprocess seams (port-review-dispatch-v1-v2 FR-009 step
+// (d), UF-FR-015): the module-local runGhCommand / runGhCommandTolerant /
+// ensureGhAvailable twins and their drain/classify plumbing moved to
+// ../../lib/gh-spawn.ts in this step. Both majors' tool cores share
+// buildReviewDispatchRegistry, so every gh call on either adapter path now
+// goes through this one seam — Bun.spawn resolved from the global at call
+// time (argument arrays only, never a shell string or BunShell: R7 / 039
+// FR-011), and injectable per runner via createGhCliRunner so fakes can
+// intercept gh calls on both paths.
+import {
+  classifyError,
+  deriveBaseRepository,
+  deriveCheckEligibility,
+  ensureGhAvailable,
+  ghFailureError,
+  runGhCommand,
+  runGhCommandTolerant,
+  tryParseJsonArray,
+  type FetchContextError,
+  type GhCommandResult,
+  type PrChecksEligibility,
+} from "../../lib/gh-spawn.js"
+// Agent-definition temperature source (port-review-dispatch-v1-v2 UF-FR-019,
+// task 2.1): the v2 dispatch path reads the same frontmatter value the v1
+// host applies natively, so dispatched requests carry the agent's declared
+// temperature on both majors. Runtime-safe on v1: model-matrix.ts imports
+// only node:crypto, zod, and reviewer-manifest.js.
+import { readAgentTemperature } from "../../lib/model-matrix.js"
 import {
   DEFAULT_CEILING_MS,
   MAX_TIMEOUT_MS,
@@ -122,7 +162,11 @@ const MATRIX_PATH = ".uf/review-matrix.yaml"
 const MATRIX_OVERRIDE_PATH = ".uf/review-matrix.override.yaml"
 const MANIFEST_PATH = ".uf/reviewer-capabilities.yaml"
 const PLAN_VERSION = 1
-const REVIEW_DISPATCH_SCHEMA_VERSION = "1.1.0"
+// 1.2.0 adds the optional `opencode_version` payload field (UF-FR-017):
+// the OpenCode host version the dispatch ran under, stamped by the
+// persistence seam on both majors. Every 1.1.0 and 1.0.0 artifact stays
+// valid under 1.2.0 (additive minor).
+const REVIEW_DISPATCH_SCHEMA_VERSION = "1.2.0"
 const REVIEW_VERDICT_SCHEMA_VERSION = "2.0.0"
 const REVIEW_DISPATCH_FAILURE_SCHEMA_VERSION = "1.0.0"
 // Distinct from REVIEW_DISPATCH_ARTIFACT_TYPE ("review-dispatch") so
@@ -1033,6 +1077,12 @@ const ReviewDispatchPayloadSchema = z
     command: z.enum(["review-council", "triage-issue", "address-feedback", "speckit-testreview"]),
     mode: z.enum(["code", "specs", "triage", "feedback", "test"]),
     full: z.boolean(),
+    // UF-FR-017 (1.2.0): the OpenCode host version the dispatch ran under.
+    // The input shape accepts a caller-supplied value so it mirrors the
+    // artifact shape, but persistEnvelope is the sole writer: it overrides
+    // the value with the host-resolved version and drops it when none
+    // resolved. A leading digit keeps the major readable at a glance.
+    opencode_version: z.string().min(1).max(64).regex(/^[0-9]/).optional(),
     input_context: InputContextSchema,
     change_profile: ChangeProfileSchema,
     plan_version: z.literal(1),
@@ -1190,6 +1240,13 @@ export interface ArtifactFileHandle {
 /** Injectable filesystem, clock, and UUID operations used by finalization. */
 export interface FinalizationDependencies {
   readonly projectRoot: string
+  /**
+   * OpenCode host version the persistence seam stamps into the payload as
+   * `opencode_version` (UF-FR-017). Undefined omits the field; a value that
+   * fails the field's schema shape degrades to absent rather than failing
+   * the publish.
+   */
+  readonly opencodeVersion: string | undefined
   readonly mkdir: (path: string, options: { readonly recursive: true; readonly mode: number }) => Promise<unknown>
   readonly chmod: (path: string, mode: number) => Promise<void>
   readonly open: (path: string, flags: string, mode?: number) => Promise<ArtifactFileHandle>
@@ -1205,7 +1262,7 @@ export interface ReviewDispatchEnvelope {
   readonly version: "1.0.0"
   readonly timestamp: string
   readonly artifact_type: "review-dispatch"
-  readonly schema_version: "1.1.0"
+  readonly schema_version: "1.2.0"
   readonly context: {
     readonly branch: string
     readonly commit: string
@@ -3232,13 +3289,15 @@ export function buildFailureRecordEnvelope(
  * Reorders a payload for persistence so a reader that only sees the head of
  * the artifact still gets the decision, findings, advisories, and lesson
  * proposals: plan and runs (which repeat every run's findings) come last.
- * Values are unchanged; an absent proposals array stays absent (RD-FR-054).
+ * Values are unchanged; absent optional keys stay absent rather than
+ * serializing as explicit undefined (RD-FR-054, UF-FR-017).
  */
 function artifactPayloadOrder(payload: ReviewDispatchPayload): ReviewDispatchPayload {
   return {
     command: payload.command,
     mode: payload.mode,
     full: payload.full,
+    ...(payload.opencode_version === undefined ? {} : { opencode_version: payload.opencode_version }),
     input_context: payload.input_context,
     change_profile: payload.change_profile,
     plan_version: payload.plan_version,
@@ -3265,7 +3324,20 @@ async function persistEnvelope(
   await dependencies.mkdir(directory, { recursive: true, mode: 0o750 })
   await dependencies.chmod(directory, 0o750)
   const correlationID = input.payload.correlation_id
-  const payload = artifactPayloadOrder({ ...input.payload, correlation_id: correlationID })
+  // UF-FR-017: the persistence seam is the sole writer of `opencode_version`
+  // — the caller-supplied value is overridden with the host-resolved one,
+  // and a value that fails the field's shape (or an unresolved one) drops
+  // to absent so a malformed host version degrades instead of failing the
+  // publish. `.optional().safeParse(undefined)` succeeds with undefined, so
+  // the absent case flows through the same guard.
+  const parsedVersion = ReviewDispatchPayloadSchema.shape.opencode_version.safeParse(
+    dependencies.opencodeVersion,
+  )
+  const payload = artifactPayloadOrder({
+    ...input.payload,
+    correlation_id: correlationID,
+    opencode_version: parsedVersion.success ? parsedVersion.data : undefined,
+  })
   const timestamp = dependencies.now().toISOString()
   const envelope = envelopeFor(payload, input.provenance, timestamp)
   const targetPath = join(directory, `${correlationID}.json`)
@@ -3630,11 +3702,18 @@ export async function finalizeReviewDispatch(
 /**
  * Creates production finalization dependencies rooted at one OpenCode worktree.
  * @param projectRoot Absolute project worktree path.
+ * @param opencodeVersion OpenCode host version stamped into the payload
+ *   (UF-FR-017); omitted when the host did not resolve one, which leaves
+ *   the artifact without the field.
  * @returns Node-backed dependencies; callers may replace operations for isolated tests.
  */
-export function createFinalizationDependencies(projectRoot: string): FinalizationDependencies {
+export function createFinalizationDependencies(
+  projectRoot: string,
+  opencodeVersion?: string,
+): FinalizationDependencies {
   return {
     projectRoot,
+    opencodeVersion,
     mkdir,
     chmod,
     open: async (path: string, flags: string, mode?: number): Promise<ArtifactFileHandle> => {
@@ -3768,11 +3847,33 @@ const DispatchAgentRunInputSchema = z
     }
   })
 
+/**
+ * v2 runtime binding for the dispatch executor path (UF-FR-016, FR-009
+ * step (b)): the v2 session domain captured once at plugin setup, plus an
+ * optional per-call abort signal. When the binding is present,
+ * executeDispatchRun routes host model resolution and the child-session
+ * lifecycle through the v2 twins (resolveHostModelV2 /
+ * executeAgentSessionV2 over the shared executor-watchdog.ts); when it is
+ * absent, the v1 client path runs unchanged. The dual-entry adapters
+ * construct it from the v2 plugin context (UF-FR-013, task 2.3): the
+ * session is captured at setup, while the per-call abort reaches the
+ * child through the calling context — runDispatchChildSession falls back
+ * to context.abort when no explicit signal is carried. A direct caller
+ * (the v2 executor suite) supplies its own signal, which takes
+ * precedence.
+ */
+export interface DispatchAgentRunV2Binding {
+  readonly session: V2SessionDomain
+  readonly signal?: AbortSignal
+}
+
 /** Dependencies injected into the dispatch_agent_run tool handler. */
 export interface DispatchAgentRunDependencies {
   readonly plannerDependencies: PlannerDependencies
-  readonly client: PluginInput["client"]
+  readonly client: PluginInput["client"] | undefined
   readonly directory: string
+  /** When present, the v2 executor path executes (UF-FR-016). */
+  readonly v2?: DispatchAgentRunV2Binding
 }
 
 /**
@@ -3780,7 +3881,8 @@ export interface DispatchAgentRunDependencies {
  *
  * Resolves models via the review matrix (tier-based) or accepts direct provider/model-id
  * bypass. Validates agents against the reviewer manifest. Delegates session lifecycle
- * to the shared `executeAgentSession()` executor.
+ * to the shared executor — executeAgentSession on v1, executeAgentSessionV2 plus the
+ * shared executor-watchdog on the v2 binding (UF-FR-016).
  *
  * @param deps Injected planner dependencies, client, session context, and project root.
  * @returns The OpenCode tool definition for dispatch_agent_run.
@@ -4090,6 +4192,208 @@ export interface ExecuteDispatchRunOutcome {
 }
 
 /**
+ * Fail-closed executor-binding result for executeDispatchRun (UF-FR-016,
+ * FR-009 step (b)): a caller that supplies neither a v1 client nor a v2
+ * session binding can run neither host resolution nor child execution.
+ * Unreachable on the v1 server entry, where input.client is always
+ * defined.
+ */
+function missingDispatchBindingResult(options: ExecuteDispatchRunOptions): InvokeAgentResult {
+  return failedResult(
+    makeProvenance(
+      options.agent,
+      options.model ?? options.tier ?? "standard",
+      options.variant ?? null,
+      options.readOnly,
+    ),
+    "invalid_invocation",
+    "dispatch execution requires a v1 client or a v2 session binding",
+    false,
+  )
+}
+
+/**
+ * Host-model resolution through the active executor binding (UF-FR-016,
+ * FR-009 step (b)): v2 introspects the parent assistant message via the
+ * session domain (resolveHostModelV2); v1 reads it through the plugin
+ * client (resolveHostModel). Both throw identical
+ * StructuralHostModelError / transient failures, so
+ * hostResolutionFailureResult classifies them the same on either major.
+ * The client narrowing guard is unreachable — executeDispatchRun
+ * fail-closes when a caller supplies neither binding — and exists to
+ * narrow the type.
+ */
+function resolveDispatchHostModel(
+  deps: DispatchAgentRunDependencies,
+  context: ToolContext,
+): Promise<{ identity: ModelIdentity; variant: string | undefined }> {
+  if (deps.v2 !== undefined) {
+    return resolveHostModelV2(deps.v2.session, context.sessionID, context.messageID, context.abort)
+  }
+  const v1Client = deps.client
+  if (v1Client === undefined) {
+    return Promise.reject(
+      new StructuralHostModelError(
+        "dispatch execution has no client or session binding",
+        "re-invoke the dispatch with a v1 client or a v2 session binding",
+      ),
+    )
+  }
+  return resolveHostModel(
+    { client: v1Client, sessionID: context.sessionID, messageID: context.messageID, directory: deps.directory },
+    context.abort,
+  )
+}
+
+/** Disposable v2 session-hook registration, derived from the pinned SDK's hook signature. */
+type V2SessionHookRegistration = Awaited<ReturnType<V2SessionDomain["hook"]>>
+
+/**
+ * Carry the agent definition's declared temperature on the v2 dispatch path
+ * (UF-FR-019, port design D6, task 2.5, FR-009 step (d)).
+ *
+ * v1 applies `.opencode/agents/<name>.md` frontmatter `temperature` to the
+ * child's model request natively; v2 does not (spec 039 FR-012 status at
+ * port time: cutover gate c1_temperature not holding), and the pinned v2
+ * session API carries no generation options on `session.create` or
+ * `session.prompt`. Of the issue-named transports, this plugin therefore
+ * uses the `context` session hook: it is the only surface the pinned
+ * @opencode/plugin 2.6.6 SDK exposes for per-request generation options, so
+ * the dispatch path itself reads the same source value v1 reads
+ * (readAgentTemperature, task 2.1) and registers one `context` hook whose
+ * handler writes that value into the dispatched request's options —
+ * `options.temperature`, a typed portable sampling knob the host forwards
+ * to the provider. The handler is scoped to the dispatched agent's primary
+ * requests (v1 applies an agent's temperature wherever that agent runs;
+ * title and compaction requests keep host options), overriding any value
+ * already present so the declared temperature wins exactly as on v1. The
+ * registration is disposed by the caller when the child run ends, so the
+ * hook never outlives the dispatch.
+ *
+ * Advisory by design, mirroring v1 host semantics: a temperature that is
+ * absent, malformed, unreadable, or uncarriable resolves to null and the
+ * child runs at the host default — a dispatch never fails over
+ * temperature. The agent frontmatter itself is never modified on either
+ * major.
+ *
+ * @param session v2 session domain captured at plugin setup.
+ * @param plannerDeps Injected read seam for the agent definition (the loadModelMatrix pattern).
+ * @param agent Manifest-declared divisor-* review agent being dispatched.
+ * @returns The hook registration to dispose after the child run, or null when the agent declares no carriable temperature.
+ */
+async function carryAgentTemperatureV2(
+  session: V2SessionDomain,
+  plannerDeps: PlannerDependencies,
+  agent: string,
+): Promise<V2SessionHookRegistration | null> {
+  let registration: V2SessionHookRegistration
+  try {
+    const temperature = await readAgentTemperature(plannerDeps, agent)
+    if (temperature === null) {
+      return null
+    }
+    registration = await session.hook("context", (request) => {
+      if (request.agent === agent && request.kind === "primary") {
+        request.options.temperature = temperature
+      }
+    })
+  } catch {
+    // v1 semantics: the host applies frontmatter temperature only when a
+    // well-formed definition exists and never fails a session over it.
+    return null
+  }
+  return registration
+}
+
+/**
+ * Child-session execution through the active executor binding (UF-FR-016,
+ * FR-009 step (b)): the v2 branch runs the identical lifecycle —
+ * hierarchical budget, wall clock, idle and compaction-storm guards from
+ * the shared executor-watchdog.ts, non-blocking session.prompt with
+ * wait+context reads, finish:"error" / error.type:"aborted" handling,
+ * usage/cost read from the assistant message, and synthetic
+ * parent-message filtering — through executeAgentSessionV2; the v1 branch
+ * keeps the unchanged client path. The client narrowing guard is
+ * unreachable — executeDispatchRun fail-closes when a caller supplies
+ * neither binding. The v2 branch also carries the agent definition's
+ * declared temperature through the context session hook (UF-FR-019,
+ * task 2.5): registered before the child exists so its first primary
+ * request already carries it, and disposed when the run ends.
+ */
+async function runDispatchChildSession(
+  deps: DispatchAgentRunDependencies,
+  context: ToolContext,
+  options: ExecuteDispatchRunOptions,
+  selectedModel: ModelIdentity,
+  selectedVariant: string | undefined,
+  provenance: InvocationProvenance,
+): Promise<InvokeAgentResult> {
+  if (deps.v2 !== undefined) {
+    // UF-FR-019 (task 2.5, FR-009 step (d)): the v2 host does not apply the
+    // agent definition's temperature (039 FR-012 at port time), so the
+    // dispatch path carries it itself for the child's lifetime. Null means
+    // no carriable temperature — the child runs at the host default.
+    const temperatureRegistration = await carryAgentTemperatureV2(
+      deps.v2.session,
+      deps.plannerDependencies,
+      options.agent,
+    )
+    try {
+      return await executeAgentSessionV2(
+        {
+          session: deps.v2.session,
+          sessionID: context.sessionID,
+          directory: deps.directory,
+          // UF-FR-013 (task 2.3): the dual-entry registry carries the session
+          // domain captured at setup with no signal — the per-call abort flows
+          // through the adapted calling context. An explicit binding signal
+          // (the v2 executor suite's direct calls) takes precedence.
+          parentAbort: deps.v2.signal ?? context.abort,
+          timeoutMilliseconds: options.timeoutMilliseconds,
+        },
+        options.agent,
+        options.promptText,
+        selectedModel,
+        selectedVariant,
+        options.readOnly,
+        provenance,
+      )
+    } finally {
+      if (temperatureRegistration !== null) {
+        // Best-effort disposal: a failed dispose must not mask the run's
+        // result, and an undisposed registration only outlives the run
+        // until plugin teardown — temperature never fails a dispatch.
+        await temperatureRegistration.dispose().catch(() => {})
+      }
+    }
+  }
+  const v1Client = deps.client
+  if (v1Client === undefined) {
+    return failedResult(
+      provenance,
+      "invalid_invocation",
+      "v1 dispatch execution requires a v1 client binding",
+      false,
+    )
+  }
+  return await executeAgentSession(
+    {
+      client: v1Client,
+      sessionID: context.sessionID,
+      directory: deps.directory,
+      parentAbort: context.abort,
+      timeoutMilliseconds: options.timeoutMilliseconds,
+    },
+    options.agent,
+    options.promptText,
+    selectedModel,
+    selectedVariant,
+    options.readOnly,
+    provenance,
+  )
+}
+
+/**
  * Execute one planned Divisor review-agent run end to end — the shared
  * dispatch core extracted from dispatchAgentRun (design D4, task 5.2 of
  * fix-review-dispatch-recovery) so redispatch_failed_runs (task 6.2) can
@@ -4101,7 +4405,10 @@ export interface ExecuteDispatchRunOutcome {
  * resolution for host-source entries — which never consult the matrix, so the
  * tier default is unreachable for them — review matrix tier, or host-model
  * inheritance for advisor runs); execute the
- * child session via the shared executeAgentSession executor; harvest
+ * child session via the shared executor — executeAgentSession on the v1
+ * client path, its v2 twin (executeAgentSessionV2 + shared
+ * executor-watchdog) on the v2 binding, per UF-FR-016 / FR-009 step (b);
+ * harvest
  * submitted findings and lesson proposals; apply the RD-FR-026
  * post-submission reclassification; and persist the run file to the
  * dispatch session directory atomically (best effort for
@@ -4152,6 +4459,16 @@ export async function executeDispatchRun(
       options.readOnly,
     )
 
+  // UF-FR-016 (FR-009 step (b)): the v1 path always carries a client; the
+  // v2 path carries the session domain on its binding. Fail closed before
+  // any policy or model-resolution work when a caller supplies neither —
+  // neither host resolution (resolveDispatchHostModel) nor child execution
+  // (runDispatchChildSession) can run. Unreachable on the v1 server entry
+  // (input.client is always defined).
+  if (deps.v2 === undefined && deps.client === undefined) {
+    return earlyExit(missingDispatchBindingResult(options))
+  }
+
   // Load policies once — provides both manifest (for agent validation) and matrix (for tier resolution).
   let policies: { readonly matrix: ReviewMatrix; readonly manifest: ReviewerManifest }
   try {
@@ -4187,15 +4504,13 @@ export async function executeDispatchRun(
     // issue #901): planner host-fallback entries carry null model and null tier
     // — "use the active host model" — so matrix profiles MUST NOT be consulted
     // and the tier ?? "standard" default below stays unreachable for host
-    // entries. Mirrors the advisor branch (#693): shared resolveHostModel
-    // lookup, host-run provenance via hostResolvedParent, and early exits
+    // entries. Mirrors the advisor branch (#693): shared binding-aware host
+    // lookup (resolveDispatchHostModel), host-run provenance via
+    // hostResolvedParent, and early exits
     // classified per RD-FR-038 (structural / transient / cancelled) on
     // failure.
     try {
-      const hostResult = await resolveHostModel(
-        { client: deps.client, sessionID: context.sessionID, messageID: context.messageID, directory: deps.directory },
-        context.abort,
-      )
+      const hostResult = await resolveDispatchHostModel(deps, context)
       selectedModel = hostResult.identity
       selectedVariant = hostResult.variant
       requestedModelLabel = null
@@ -4214,10 +4529,7 @@ export async function executeDispatchRun(
       if (source === "advisor") {
         // Advisor runs with no profile model inherit the parent session model.
         try {
-          const hostResult = await resolveHostModel(
-            { client: deps.client, sessionID: context.sessionID, messageID: context.messageID, directory: deps.directory },
-            context.abort,
-          )
+          const hostResult = await resolveDispatchHostModel(deps, context)
           selectedModel = hostResult.identity
           selectedVariant = hostResult.variant
           requestedModelLabel = null
@@ -4254,17 +4566,11 @@ export async function executeDispatchRun(
     provenance.resolved_parent_variant = hostResolvedParent.variant
   }
 
-  // Delegate session lifecycle to the shared executor.
+  // Delegate the child session lifecycle to the shared executor through
+  // the invocation's major (runDispatchChildSession, UF-FR-016 / FR-009
+  // step (b)).
   const startedAt = new Date().toISOString()
-  const executorDeps: ExecutorDependencies = {
-    client: deps.client,
-    sessionID: context.sessionID,
-    directory: deps.directory,
-    parentAbort: context.abort,
-    timeoutMilliseconds: options.timeoutMilliseconds,
-  }
-
-  const result = await executeAgentSession(executorDeps, options.agent, options.promptText, selectedModel, selectedVariant, options.readOnly, provenance)
+  const result = await runDispatchChildSession(deps, context, options, selectedModel, selectedVariant, provenance)
   const finishedAt = new Date().toISOString()
 
   // Harvest submitted findings/proposals from child session via the in-process Map.
@@ -10293,16 +10599,10 @@ function createRedispatchFailedRunsTool(deps: DispatchAgentRunDependencies): Ret
 // the capture-path `exceeds_threshold` computation and prompt-assembly
 // delivery-mode selection both import it (RD-FR-032, design D1).
 
-/** Timeout (ms) applied to individual `gh` CLI invocations. */
-const GH_CLI_TIMEOUT_MS = 30_000
-
-/** Structured error shape returned on failure. */
-interface FetchContextError {
-  readonly error: true
-  readonly code: string
-  readonly message: string
-  readonly retryable: boolean
-}
+// GH_CLI_TIMEOUT_MS and the FetchContextError shape now live in
+// ../../lib/gh-spawn.ts with the runners that produce them (FR-009 step
+// (d)): every gh-backed fetch core imports the shared seam, so the
+// timeout constant and the structured error shape stay single-sourced.
 
 /** Output shape for a successful fetch_pr_review_context call. */
 interface FetchPrReviewContextOutput {
@@ -10342,124 +10642,14 @@ interface FetchPrReviewContextOutput {
   readonly warnings: string[]
 }
 
-/**
- * Build the Error for a failed `gh` invocation, annotated with the
- * structured `ghCode` and `retryable` properties for classifyError.
- *
- * Classification delegates to the shared `classifyGhFailure` table
- * (`../../lib/gh-error.ts`) so this plugin and the uf-workflow
- * feedback tools report identical codes for identical failures
- * (FRR-FR-001, issue #1023 MEDIUM 3). Semantics: stderr text keys
- * (timeout, rate limit, authentication) first; gh's documented
- * exit code 4 ("a command requires authentication") as the fallback
- * authentication signal. Shared by runGhCommand's non-zero-exit
- * throw and fetch_pr_checks' exit-code-tolerant classification of
- * stdout that carries no check-status data, so both paths produce
- * identically classified errors.
- *
- * @param stderr The gh process's stderr text.
- * @param exitCode The gh process's exit code.
- * @returns An Error whose `ghCode` and `retryable` properties classify the failure.
- */
-function ghFailureError(stderr: string, exitCode: number): Error & { ghCode: string; retryable: boolean } {
-  const { code, retryable } = classifyGhFailure({ stderr, exitCode })
-  const detail = stderr.trim()
-  const message =
-    code === "timeout"
-      ? `gh CLI timed out: ${detail}`
-      : code === "rate_limited"
-        ? `GitHub API rate limited: ${detail}`
-        : code === "gh_auth_failed"
-          ? `gh CLI is not authenticated (exit ${exitCode}): ${detail}`
-          : `gh CLI failed (exit ${exitCode}): ${detail}`
-  return Object.assign(new Error(message), { ghCode: code, retryable })
-}
-
-/**
- * Run a `gh` CLI command via Bun.spawn with an argument array.
- *
- * Uses Bun.spawn (NOT template literals or BunShell) to prevent
- * command injection from untrusted PR metadata. All arguments
- * are passed as discrete array elements.
- *
- * @param args CLI arguments (e.g. ["pr", "view", "123", "--json", "..."]).
- * @param timeoutMs Bounded abort timeout in milliseconds; defaults to
- *   GH_CLI_TIMEOUT_MS. Callers whose single spawn fans out into several
- *   sequential HTTP round trips (e.g. `gh api --paginate`) pass their own
- *   conservative named constant — fetch_gaze_ci_report's
- *   GAZE_GH_API_TIMEOUT_MS — so a hung GitHub API cannot stall the
- *   consuming command.
- * @returns Resolved stdout as a UTF-8 string.
- * @throws On non-zero exit, timeout, or rate-limit detection.
- */
-async function runGhCommand(args: readonly string[], timeoutMs: number = GH_CLI_TIMEOUT_MS): Promise<string> {
-  const process = Bun.spawn(["gh", ...args], {
-    stdout: "pipe",
-    stderr: "pipe",
-    signal: AbortSignal.timeout(timeoutMs),
-  })
-
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(process.stdout).text(),
-    new Response(process.stderr).text(),
-    process.exited,
-  ])
-
-  if (exitCode !== 0) {
-    // AbortSignal timeouts already rejected the Promise.all above; only
-    // gh-reported failures reach this throw.
-    throw ghFailureError(stderr, exitCode)
-  }
-
-  return stdout
-}
-
-/**
- * Classify a caught error into a structured FetchContextError.
- *
- * Detects AbortSignal timeout errors, gh-annotated error codes,
- * and falls back to generic api_error for unknown failures.
- */
-function classifyError(error: unknown, fallbackCode: string, fallbackMessage: string): FetchContextError {
-  if (error instanceof DOMException && error.name === "AbortError") {
-    return { error: true, code: "timeout", message: "gh CLI call timed out", retryable: true }
-  }
-  if (error instanceof Error) {
-    const annotated = error as Error & { ghCode?: string; retryable?: boolean }
-    if (annotated.ghCode !== undefined) {
-      // Retryability travels with the shared classification
-      // (ghFailureError annotates both from classifyGhFailure), so
-      // a code added to the shared table keeps its retryability
-      // here without further edits.
-      return {
-        error: true,
-        code: annotated.ghCode,
-        message: error.message,
-        retryable: annotated.retryable ?? false,
-      }
-    }
-    return { error: true, code: fallbackCode, message: error.message, retryable: false }
-  }
-  return { error: true, code: fallbackCode, message: fallbackMessage, retryable: false }
-}
-
-/**
- * Derive the base repository (`owner/repo`) from a PR url.
- *
- * `gh pr view --json` exposes no `baseRepository` field, but the PR
- * url is always rooted at the base repository — on fork PRs the url
- * names the base while `headRepository` names the fork (design D2 of
- * extend-fetch-pr-review-context). Fork orientation is therefore
- * derivable by comparing `head_repository` with `base_repository`.
- *
- * @param url PR url as returned by `gh pr view --json url`.
- * @returns The `owner/repo` base repository slug, or null when the
- *   url does not parse as a base-repository PR url.
- */
-function deriveBaseRepository(url: string): string | null {
-  const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/\d+$/.exec(url)
-  return match === null ? null : `${match[1]}/${match[2]}`
-}
+// ghFailureError, runGhCommand, classifyError, and deriveBaseRepository
+// moved to ../../lib/gh-spawn.ts (FR-009 step (d), UF-FR-015): the v2
+// adapter port is the third consumer the runGhCommandTolerant twin note
+// anticipated, so this plugin's fetch cores now import the one shared,
+// injectable seam. gh-spawn resolves Bun.spawn from the global runtime at
+// call time with argument arrays only — never a shell string, never
+// BunShell — so global-patching test fakes intercept on both adapter
+// paths and untrusted PR metadata cannot inject (R7 / 039 FR-011).
 
 /**
  * Fetch all PR review context in one deterministic call.
@@ -10488,35 +10678,12 @@ async function fetchPrReviewContext(
 ): Promise<FetchPrReviewContextOutput | FetchContextError> {
 
   // ── 1.2a: Validate gh CLI availability and auth ──────────
-  try {
-    const whichProcess = Bun.spawn(["which", "gh"], {
-      stdout: "pipe",
-      stderr: "pipe",
-      signal: AbortSignal.timeout(5_000),
-    })
-    const whichExit = await whichProcess.exited
-    if (whichExit !== 0) {
-      return {
-        error: true,
-        code: "gh_not_found",
-        message: "gh CLI not found in PATH. Install from https://cli.github.com/",
-        retryable: false,
-      }
-    }
-  } catch {
-    return {
-      error: true,
-      code: "gh_not_found",
-      message: "gh CLI not found in PATH. Install from https://cli.github.com/",
-      retryable: false,
-    }
-  }
-
-  try {
-    await runGhCommand(["auth", "status"])
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "gh auth status failed"
-    return { error: true, code: "gh_auth_failed", message, retryable: false }
+  // Shared prologue (../../lib/gh-spawn.ts): `which gh` fails fast with
+  // gh_not_found and `gh auth status` with gh_auth_failed, so consuming
+  // commands can map both to their existing STOP messages.
+  const prologueError = await ensureGhAvailable()
+  if (prologueError !== null) {
+    return prologueError
   }
 
   // ── 1.2b: Fetch PR metadata ─────────────────────────────
@@ -10877,12 +11044,10 @@ const NO_CHECKS_REPORTED_PATTERN = /no checks reported/i
  */
 const PR_CHECKS_NOT_FOUND_PATTERN = /not found|no pull request|could not find|could not resolve to a pullrequest/i
 
-/** gh check `bucket` values fetch_pr_checks recognizes. Verified against
- * gh 2.91.0 (2026-10-28, issue #861); anything else classifies fail-closed. */
-const KNOWN_CHECK_BUCKETS: ReadonlySet<string> = new Set(["pass", "fail", "pending", "skipping", "cancel"])
-
-/** Eligibility classification derived from observed check buckets. */
-type PrChecksEligibility = "failing" | "pending" | "passing"
+// KNOWN_CHECK_BUCKETS (verified against gh 2.91.0, 2026-10-28, issue #861)
+// and the PrChecksEligibility classification moved to ../../lib/gh-spawn.ts
+// with deriveCheckEligibility (FR-009 step (d)); the import above carries
+// both, and unknown buckets still classify fail-closed as pending.
 
 /** Output shape for a successful fetch_pr_checks call. */
 interface FetchPrChecksOutput {
@@ -10897,108 +11062,15 @@ interface FetchPrChecksOutput {
   readonly warnings: string[]
 }
 
-/** Result of an exit-code-tolerant gh invocation. */
-interface GhCommandResult {
-  readonly stdout: string
-  readonly stderr: string
-  readonly exitCode: number
-}
-
-/**
- * Run a `gh` CLI command via Bun.spawn WITHOUT throwing on non-zero exit.
- *
- * Design D4 of extend-fetch-pr-review-context: `gh pr checks` exits
- * non-zero when checks fail or are pending (gh documents exit 8 for
- * pending) while still printing the authoritative JSON array to stdout.
- * runGhCommand's throw-on-non-zero contract is correct for the
- * review-dispatch sub-calls but fatal-loss for PR repair, where the
- * checks payload is the primary signal — so this variant resolves with
- * the raw streams and exit code, and the caller decides what counts as
- * data. AbortSignal timeouts still reject and classify as `timeout`.
- * Uses Bun.spawn argument arrays exactly like runGhCommand — no shell
- * layer, so untrusted check names and links cannot inject.
- *
- * Twin: uf-finale's module-local `runGhCommandTolerant`
- * (`.opencode/plugins/uf-finale/index.ts`) is the second consumer of this
- * pattern (fix-uf-finale-ci-poll-gh-schema design D2/R4). A third
- * consumer MUST trigger extraction into `.opencode/lib/`, not a third
- * local copy.
- *
- * @param args CLI arguments (e.g. ["pr", "checks", "123", "--json", "..."]).
- * @returns stdout, stderr, and the exit code.
- */
-async function runGhCommandTolerant(args: readonly string[]): Promise<GhCommandResult> {
-  const process = Bun.spawn(["gh", ...args], {
-    stdout: "pipe",
-    stderr: "pipe",
-    signal: AbortSignal.timeout(GH_CLI_TIMEOUT_MS),
-  })
-
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(process.stdout).text(),
-    new Response(process.stderr).text(),
-    process.exited,
-  ])
-
-  return { stdout, stderr, exitCode }
-}
-
-/**
- * Parse text as a JSON array, or null when it does not parse as one.
- *
- * Design D4 parsing rule: on ANY exit code, stdout that parses as a JSON
- * array is check-status data; stdout that does not — unparseable, or
- * parseable but not an array — is a fetch failure, including exit 0,
- * because gh exit codes are not a reliable indicator of stdout
- * parseability.
- *
- * @param text The gh process's stdout.
- * @returns The parsed array, or null when stdout is not a JSON array.
- */
-function tryParseJsonArray(text: string): unknown[] | null {
-  try {
-    const parsed: unknown = JSON.parse(text)
-    return Array.isArray(parsed) ? parsed : null
-  } catch {
-    return null
-  }
-}
-
-/**
- * Derive PR-repair eligibility from observed gh check buckets.
- *
- * `failing` when any check buckets as `fail`; `pending` when none fail
- * but any buckets as `pending`, `cancel`, or an unknown value (unknown
- * values also append a warning naming the value — fail-closed per design
- * D4 and risk R5, so an unrecognized status never proceeds to fixing);
- * `passing` otherwise, including when there are no checks at all.
- *
- * @param buckets The observed bucket value of each check.
- * @returns The eligibility classification and any unknown-bucket warnings.
- */
-function deriveCheckEligibility(buckets: ReadonlyArray<string>): {
-  eligibility: PrChecksEligibility
-  warnings: string[]
-} {
-  const warnings: string[] = []
-  const warnedBuckets = new Set<string>()
-  let failing = false
-  let pending = false
-  for (const bucket of buckets) {
-    if (bucket === "fail") {
-      failing = true
-    } else if (bucket === "pending" || bucket === "cancel") {
-      pending = true
-    } else if (!KNOWN_CHECK_BUCKETS.has(bucket)) {
-      pending = true
-      if (!warnedBuckets.has(bucket)) {
-        warnedBuckets.add(bucket)
-        warnings.push(`unknown check bucket ${JSON.stringify(bucket)} classified as pending (fail-closed)`)
-      }
-    }
-  }
-  return { eligibility: failing ? "failing" : pending ? "pending" : "passing", warnings }
-}
+// GhCommandResult, runGhCommandTolerant, tryParseJsonArray, and
+// deriveCheckEligibility moved to ../../lib/gh-spawn.ts (FR-009 step (d)):
+// design D4's exit-code-tolerant contract — `gh pr checks` exits non-zero
+// when checks fail or are pending (gh documents exit 8) while still
+// printing the authoritative JSON array to stdout, so stdout that parses
+// as a JSON array is check-status data on ANY exit code and the caller
+// decides what counts as data. The shared seam keeps Bun.spawn argument
+// arrays — no shell layer, so untrusted check names and links cannot
+// inject.
 
 /**
  * Fetch a PR's check-suite status and derive repair eligibility.
@@ -11020,38 +11092,13 @@ function deriveCheckEligibility(buckets: ReadonlyArray<string>): {
  */
 async function fetchPrChecks(prNumber: number): Promise<FetchPrChecksOutput | FetchContextError> {
   // ── Validate gh CLI availability and auth ──────────────────
-  // Mirrors fetchPrReviewContext's prologue: `which gh` fails fast with
-  // gh_not_found and `gh auth status` with gh_auth_failed, so repair
-  // commands can map both to their existing STOP messages (design D6).
-  try {
-    const whichProcess = Bun.spawn(["which", "gh"], {
-      stdout: "pipe",
-      stderr: "pipe",
-      signal: AbortSignal.timeout(5_000),
-    })
-    const whichExit = await whichProcess.exited
-    if (whichExit !== 0) {
-      return {
-        error: true,
-        code: "gh_not_found",
-        message: "gh CLI not found in PATH. Install from https://cli.github.com/",
-        retryable: false,
-      }
-    }
-  } catch {
-    return {
-      error: true,
-      code: "gh_not_found",
-      message: "gh CLI not found in PATH. Install from https://cli.github.com/",
-      retryable: false,
-    }
-  }
-
-  try {
-    await runGhCommand(["auth", "status"])
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "gh auth status failed"
-    return { error: true, code: "gh_auth_failed", message, retryable: false }
+  // Shared prologue (../../lib/gh-spawn.ts), the fetch trio's verbatim
+  // prologue: `which gh` fails fast with gh_not_found and `gh auth
+  // status` with gh_auth_failed, so repair commands can map both to their
+  // existing STOP messages (design D6).
+  const prologueError = await ensureGhAvailable()
+  if (prologueError !== null) {
+    return prologueError
   }
 
   // ── Fetch checks through the exit-code-tolerant path ───────
@@ -12187,39 +12234,13 @@ async function fetchFailedRunLogs(
   repo: string | undefined,
 ): Promise<FetchFailedRunLogsOutput | FetchContextError> {
   // ── Validate gh CLI availability and auth ──────────────────
-  // Mirrors fetchPrReviewContext's and fetchPrChecks's prologue: `which
-  // gh` fails fast with gh_not_found and `gh auth status` with
-  // gh_auth_failed, so repair commands can map both to their existing
-  // STOP messages (design D6).
-  try {
-    const whichProcess = Bun.spawn(["which", "gh"], {
-      stdout: "pipe",
-      stderr: "pipe",
-      signal: AbortSignal.timeout(5_000),
-    })
-    const whichExit = await whichProcess.exited
-    if (whichExit !== 0) {
-      return {
-        error: true,
-        code: "gh_not_found",
-        message: "gh CLI not found in PATH. Install from https://cli.github.com/",
-        retryable: false,
-      }
-    }
-  } catch {
-    return {
-      error: true,
-      code: "gh_not_found",
-      message: "gh CLI not found in PATH. Install from https://cli.github.com/",
-      retryable: false,
-    }
-  }
-
-  try {
-    await runGhCommand(["auth", "status"])
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "gh auth status failed"
-    return { error: true, code: "gh_auth_failed", message, retryable: false }
+  // Shared prologue (../../lib/gh-spawn.ts), the fetch trio's verbatim
+  // prologue: `which gh` fails fast with gh_not_found and `gh auth
+  // status` with gh_auth_failed, so repair commands can map both to their
+  // existing STOP messages (design D6).
+  const prologueError = await ensureGhAvailable()
+  if (prologueError !== null) {
+    return prologueError
   }
 
   // ── Fetch failed-step logs ─────────────────────────────────
@@ -12602,53 +12623,13 @@ function selectGazeCheckRun(
   return ordered[0] ?? null
 }
 
-/**
- * Validate gh CLI availability and auth before the gaze fetch's `gh` calls.
- *
- * The fetch trio (fetchPrReviewContext, fetchPrChecks,
- * fetchFailedRunLogs) each inline this prologue; extracting it here as the
- * fourth consumer follows the runGhCommandTolerant "twin" precedent — the
- * next local copy extracts rather than duplicates. The trio's inline
- * copies are now migration candidates; migrate opportunistically, not by
- * force.
- *
- * @returns null when `which gh` and `gh auth status` both succeed, or the
- *   structured gh_not_found / gh_auth_failed error the trio returns for
- *   the same failures.
- */
-async function ensureGhAvailable(): Promise<FetchContextError | null> {
-  try {
-    const whichProcess = Bun.spawn(["which", "gh"], {
-      stdout: "pipe",
-      stderr: "pipe",
-      signal: AbortSignal.timeout(5_000),
-    })
-    const whichExit = await whichProcess.exited
-    if (whichExit !== 0) {
-      return {
-        error: true,
-        code: "gh_not_found",
-        message: "gh CLI not found in PATH. Install from https://cli.github.com/",
-        retryable: false,
-      }
-    }
-  } catch {
-    return {
-      error: true,
-      code: "gh_not_found",
-      message: "gh CLI not found in PATH. Install from https://cli.github.com/",
-      retryable: false,
-    }
-  }
-
-  try {
-    await runGhCommand(["auth", "status"])
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "gh auth status failed"
-    return { error: true, code: "gh_auth_failed", message, retryable: false }
-  }
-  return null
-}
+// ensureGhAvailable moved to ../../lib/gh-spawn.ts (FR-009 step (d)): the
+// fetch trio's inline prologue copies migrated with it, so every gh-backed
+// core — the trio, fetch_gaze_ci_report, and assess_quality_gates'
+// resolvePrRepository — calls the one shared, injectable prologue. `which
+// gh` fails fast with gh_not_found and `gh auth status` with
+// gh_auth_failed, the same structured errors the trio always returned for
+// the same failures.
 
 /**
  * Render the ready-to-insert unavailability line (DE-003, RPGR-FR-005).
@@ -14053,66 +14034,305 @@ function createQualityGateDependencies(planner: PlannerDependencies, gazeStore: 
   }
 }
 
+// ── Dual-entry plugin surface (port-review-dispatch-v1-v2 D1/D2) ─────────
+
+/**
+ * Host binding for the shared registry (D1): the v1 plugin client or the
+ * v2 session domain, never both. Only the three dispatch-executor tools
+ * (dispatch_agent_run, dispatch_review_runs, redispatch_failed_runs)
+ * branch on it; every other tool binds production seams that ignore the
+ * host major. `appVersion` carries the running OpenCode version either
+ * major resolved at entry (UF-FR-017): the v2 context exposes it
+ * directly, the v1 entry reads it off the plugin runtime package, and
+ * undefined leaves the artifact without `opencode_version`.
+ */
+export type ReviewDispatchHostBinding =
+  | { readonly client: PluginInput["client"]; readonly session?: undefined; readonly appVersion?: string }
+  | { readonly session: V2SessionDomain; readonly client?: undefined; readonly appVersion?: string }
+
+/**
+ * Structural descriptor view shared by both registration adapters (D2: one
+ * behavioral truth). The v1 `tool()` helper is the identity function over
+ * its input, so every `createXxxTool` factory's return already carries
+ * `{ description, args, execute }`; this interface narrows that
+ * heterogeneous `ReturnType<typeof tool>` union into the single view the
+ * v2 loop reads — the same view uf-workflow's 42-tool port proved. The v2
+ * registration test and the CI load probe assert the runtime truth this
+ * view papers over (D5: data-driven registration).
+ */
+interface SharedToolDescriptor {
+  readonly description: string
+  readonly args?: z.ZodRawShape
+  readonly execute: (
+    args: z.infer<z.ZodObject<z.ZodRawShape>>,
+    context: ToolContext,
+  ) => Promise<string | { readonly output: string; readonly metadata?: Record<string, unknown> }>
+}
+
+/**
+ * One v2 registration derived from a shared-registry descriptor: the
+ * descriptor itself, the JSON Schema the v2 host validates input against
+ * (UF-FR-014: generated via z.toJSONSchema, never hand-authored), and a
+ * parse closure that re-parses the host-validated raw input through the
+ * same zod object so defaults and field checks apply identically on both
+ * majors.
+ */
+interface ReviewDispatchV2ToolSpec {
+  readonly name: string
+  readonly descriptor: SharedToolDescriptor
+  readonly inputJsonSchema: ReturnType<typeof z.toJSONSchema>
+  readonly parse: (raw: unknown) => z.infer<z.ZodObject<z.ZodRawShape>>
+}
+
+/**
+ * Derive one tool's v2 registration spec. No-args factories omit the args
+ * property at runtime; an empty shape covers them. The parse closure
+ * normalizes a missing raw input to `{}` so a no-args call never fails on
+ * shape, while a call missing required fields still fails closed exactly
+ * as the v1 host's zod validation would.
+ * @param name Registry key the tool registers under.
+ * @param descriptor Shared descriptor both adapters wrap.
+ * @returns The v2 registration spec for editor.add.
+ */
+function v2SpecFor(name: string, descriptor: SharedToolDescriptor): ReviewDispatchV2ToolSpec {
+  const inputSchema = z.object(descriptor.args ?? {})
+  return {
+    name,
+    descriptor,
+    inputJsonSchema: z.toJSONSchema(inputSchema),
+    parse: (raw: unknown) => inputSchema.parse(raw ?? {}),
+  }
+}
+
+/**
+ * Adapt the v2 per-call context onto the v1 ToolContext shape the shared
+ * cores read (D1: the per-call fields — sessionID, messageID, agent,
+ * signal — come from the v2 call; the session-scoped fields — directory,
+ * worktree — were captured once at plugin setup). None of the cores call
+ * metadata() or ask(), so the adapter stubs metadata inert and ask throws
+ * — reached only if a future core regresses, and a throw fails that call
+ * loudly instead of silently granting a permission the v2 host never
+ * asked for.
+ * @param callContext The v2 tool call's context fields.
+ * @param directory Session directory captured at plugin setup.
+ * @returns A v1-shaped ToolContext for the shared core.
+ */
+function adaptV2ToolContext(
+  callContext: {
+    readonly sessionID: string
+    readonly messageID: string
+    readonly agent: string
+    readonly signal: AbortSignal
+  },
+  directory: string,
+): ToolContext {
+  return {
+    sessionID: callContext.sessionID,
+    messageID: callContext.messageID,
+    agent: callContext.agent,
+    directory,
+    worktree: directory,
+    abort: callContext.signal,
+    metadata: () => {},
+    ask: () => {
+      throw new Error("review-dispatch tools never request permission")
+    },
+  }
+}
+
+/**
+ * Build the shared 26-tool registry both majors register (D2: one
+ * behavioral truth). The `tool: {` literal map stays the single
+ * enumeration tool-inventory parses; every entry binds the same factories
+ * with the same production seams as the pre-port v1 server body. Only the
+ * three dispatch-executor tools branch on the host binding — the v1 client
+ * leg is unchanged, and the v2 leg carries the session domain captured at
+ * plugin setup while the per-call abort flows through the calling context
+ * (UF-FR-013).
+ * @param projectRoot Working directory the tools operate in (worktree preferred).
+ * @param host v1 plugin client or v2 session domain.
+ * @returns The registry the v1 server returns and the v2 setup derives its
+ * registrations from.
+ */
+function buildReviewDispatchRegistry(projectRoot: string, host: ReviewDispatchHostBinding) {
+  const dependencies: PlannerDependencies = {
+    readText: async (relativePath: string): Promise<string> =>
+      readFile(resolve(projectRoot, relativePath), "utf8"),
+    parseYaml: createBunYamlParser(),
+  }
+  // Issue #1793: one Gaze report store per plugin instance, shared by the
+  // fetch tool, the dispatch, and the quality gate assessment.
+  const gazeStore = createGazeReportStore()
+  // Dispatch-executor dependencies (UF-FR-016): v1 keeps the client path;
+  // v2 carries the session domain captured at setup with no signal — the
+  // per-call abort reaches executeDispatchRun through the calling context.
+  const dispatchDeps: DispatchAgentRunDependencies =
+    host.session !== undefined
+      ? {
+          plannerDependencies: dependencies,
+          client: undefined,
+          directory: projectRoot,
+          v2: { session: host.session },
+        }
+      : {
+          plannerDependencies: dependencies,
+          client: host.client,
+          directory: projectRoot,
+        }
+  // One finalization dependency set for both finalizing tools so every
+  // artifact carries the same host-resolved OpenCode version (UF-FR-017).
+  const finalizationDependencies = createFinalizationDependencies(projectRoot, host.appVersion)
+  return {
+    tool: {
+      build_review_prompts: createBuildReviewPromptsTool(projectRoot),
+      read_diff_chunk: createReadDiffChunkTool(projectRoot),
+      read_dispatch_artifact: createReadDispatchArtifactTool(projectRoot),
+      plan_review_dispatch: createPlanReviewDispatchTool(dependencies),
+      finalize_review_dispatch: createFinalizeReviewDispatchTool(finalizationDependencies),
+      acquire_sibling_evidence: createAcquireSiblingEvidenceTool(
+        createSiblingAcquisitionDependencies(projectRoot, createBunYamlParser()),
+      ),
+      prepare_lesson_learning: createPrepareLessonLearningTool(),
+      dispatch_agent_run: createDispatchAgentRunTool(dispatchDeps),
+      submit_review_findings: createSubmitReviewFindingsTool(),
+      submit_lesson_proposal: createSubmitLessonProposalTool(),
+      consolidate_dispatch: createConsolidateDispatchTool(finalizationDependencies),
+      dispatch_review_runs: createDispatchReviewRunsTool(
+        dispatchDeps,
+        createSiblingAcquisitionDependencies(projectRoot, createBunYamlParser()),
+        projectRoot,
+        gazeStore,
+      ),
+      dispatch_status: createDispatchStatusTool(),
+      read_assessment_fields: createReadAssessmentFieldsTool(),
+      discard_orphaned_submissions: createDiscardOrphanedSubmissionsTool(),
+      redispatch_failed_runs: createRedispatchFailedRunsTool(dispatchDeps),
+      fetch_pr_review_context: createFetchPrReviewContextTool(),
+      fetch_pr_checks: createFetchPrChecksTool(),
+      resolve_review_mode: createResolveReviewModeTool(),
+      assess_prior_review_staleness: createAssessPriorReviewStalenessTool(),
+      render_review_findings: createRenderReviewFindingsTool(),
+      write_review_result: createWriteReviewResultTool(projectRoot),
+      fetch_failed_run_logs: createFetchFailedRunLogsTool(),
+      fetch_gaze_ci_report: createFetchGazeCiReportTool(gazeStore),
+      assess_quality_gates: createAssessQualityGatesTool(createQualityGateDependencies(dependencies, gazeStore)),
+      capture_review_diff: createCaptureReviewDiffTool(createReviewDiffDependencies(projectRoot)),
+    },
+  }
+}
+
+/**
+ * Default module resolver for the v1 runtime version: `import.meta.resolve`
+ * (Bun and Node both implement it), feature-detected so a runtime without
+ * it degrades instead of throwing at plugin load.
+ */
+function defaultResolveModule(specifier: string): string {
+  const resolveFn = (import.meta as unknown as { readonly resolve?: (s: string) => string }).resolve
+  if (typeof resolveFn !== "function") {
+    throw new Error("import.meta.resolve is unavailable in this runtime")
+  }
+  return resolveFn(specifier)
+}
+
+/**
+ * Resolves the running OpenCode version for the v1 host binding
+ * (UF-FR-017). The v1 `@opencode-ai/plugin` SDK exposes no version surface
+ * — no field on PluginInput, no host env var, no version route — but the
+ * host and the plugin runtime package are versioned in lockstep (the host
+ * resolves the package the plugin imports), so the resolved package's
+ * `package.json` version names the running v1 host. Every failure mode
+ * (resolver unavailable, non-URL resolution, unreadable or unparsable
+ * manifest, missing or non-string version) degrades to undefined — the
+ * version is a provenance nicety that must never fail plugin load or
+ * artifact persistence.
+ *
+ * @param resolveModule Resolves a module specifier to a URL string.
+ * @param readPackageJson Reads a UTF-8 JSON file from a path.
+ * @returns The v1 runtime version, or undefined when unresolvable.
+ */
+export async function resolveV1RuntimeVersion(
+  resolveModule: (specifier: string) => string = defaultResolveModule,
+  readPackageJson: (path: string) => Promise<string> = (path) => readFile(path, "utf8"),
+): Promise<string | undefined> {
+  try {
+    const moduleUrl = new URL(resolveModule("@opencode-ai/plugin"))
+    const packagePath = fileURLToPath(new URL("../package.json", moduleUrl))
+    const manifest = JSON.parse(await readPackageJson(packagePath)) as { readonly version?: unknown }
+    return typeof manifest.version === "string" && manifest.version !== "" ? manifest.version : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Reads the running OpenCode version off a v2 plugin context (UF-FR-017):
+ * `context.app.version`. Defensive on purpose — the version must degrade to
+ * absent, never break plugin load, when the host (or a test fake) omits
+ * `app` or carries a non-string version.
+ * @param context The v2 plugin context captured at setup.
+ * @returns The v2 host version, or undefined when absent or malformed.
+ */
+function readHostAppVersion(context: V2Plugin.Context): string | undefined {
+  const version = (context as unknown as { readonly app?: { readonly version?: unknown } }).app?.version
+  return typeof version === "string" && version !== "" ? version : undefined
+}
+
+/**
+ * v2 plugin setup (D1): capture the session directory once, build the
+ * same 26-tool registry the v1 server serves, and register each tool
+ * data-driven through the tool transform — one loop derives every
+ * editor.add entry from its shared descriptor, so the v1 registry map
+ * stays the single enumeration and the descriptions, schemas, and
+ * behavior are single-sourced. The execute wrapper zod-parses the
+ * host-validated raw input (defaults and field checks apply exactly as on
+ * v1), adapts the per-call context, and maps the v1 tool result — a
+ * string or an `{ output, metadata }` envelope — onto the v2
+ * `{ content, metadata }` result, preserving the provenance/usage
+ * metadata dispatch_agent_run and dispatch_review_runs report
+ * (UF-FR-020). Disposal disposes the transform registration.
+ * @param context The v2 plugin context.
+ * @returns A cleanup that disposes the registration.
+ */
+async function setupV2(context: V2Plugin.Context) {
+  const directory = context.location.directory
+  const registry = buildReviewDispatchRegistry(directory, {
+    session: context.session,
+    appVersion: readHostAppVersion(context),
+  })
+  const specs = Object.entries(registry.tool).map(([name, descriptor]) =>
+    v2SpecFor(name, descriptor as unknown as SharedToolDescriptor),
+  )
+  const registration = await context.tool.transform((editor) => {
+    for (const spec of specs) {
+      editor.add({
+        name: spec.name,
+        description: spec.descriptor.description,
+        input: spec.inputJsonSchema,
+        execute: async (rawInput, toolContext) => {
+          const result = await spec.descriptor.execute(
+            spec.parse(rawInput),
+            adaptV2ToolContext(toolContext, directory),
+          )
+          if (typeof result === "string") return { content: result }
+          const metadata = result.metadata
+          return metadata === undefined ? { content: result.output } : { content: result.output, metadata }
+        },
+      })
+    }
+  })
+  return async () => {
+    await registration.dispose()
+  }
+}
+
 /** Auto-discovered OpenCode policy plugin for deterministic review planning and finalization. */
 export const ReviewDispatchPlugin = {
-  id: "review-dispatch",
-  server: async (input) => {
-    const projectRoot = input.worktree || input.directory
-    const client = input.client
-    const dependencies: PlannerDependencies = {
-      readText: async (relativePath: string): Promise<string> =>
-        readFile(resolve(projectRoot, relativePath), "utf8"),
-      parseYaml: createBunYamlParser(),
-    }
-    // Issue #1793: one Gaze report store per plugin instance, shared by the
-    // fetch tool, the dispatch, and the quality gate assessment.
-    const gazeStore = createGazeReportStore()
-    return {
-      tool: {
-        build_review_prompts: createBuildReviewPromptsTool(projectRoot),
-        read_diff_chunk: createReadDiffChunkTool(projectRoot),
-        read_dispatch_artifact: createReadDispatchArtifactTool(projectRoot),
-        plan_review_dispatch: createPlanReviewDispatchTool(dependencies),
-        finalize_review_dispatch: createFinalizeReviewDispatchTool(createFinalizationDependencies(projectRoot)),
-        acquire_sibling_evidence: createAcquireSiblingEvidenceTool(
-          createSiblingAcquisitionDependencies(projectRoot, createBunYamlParser()),
-        ),
-        prepare_lesson_learning: createPrepareLessonLearningTool(),
-        dispatch_agent_run: createDispatchAgentRunTool({
-          plannerDependencies: dependencies,
-          client,
-          directory: projectRoot,
-        }),
-        submit_review_findings: createSubmitReviewFindingsTool(),
-        submit_lesson_proposal: createSubmitLessonProposalTool(),
-        consolidate_dispatch: createConsolidateDispatchTool(createFinalizationDependencies(projectRoot)),
-        dispatch_review_runs: createDispatchReviewRunsTool(
-          { plannerDependencies: dependencies, client, directory: projectRoot },
-          createSiblingAcquisitionDependencies(projectRoot, createBunYamlParser()),
-          projectRoot,
-          gazeStore,
-        ),
-        dispatch_status: createDispatchStatusTool(),
-        read_assessment_fields: createReadAssessmentFieldsTool(),
-        discard_orphaned_submissions: createDiscardOrphanedSubmissionsTool(),
-        redispatch_failed_runs: createRedispatchFailedRunsTool({
-          plannerDependencies: dependencies,
-          client,
-          directory: projectRoot,
-        }),
-        fetch_pr_review_context: createFetchPrReviewContextTool(),
-        fetch_pr_checks: createFetchPrChecksTool(),
-        resolve_review_mode: createResolveReviewModeTool(),
-        assess_prior_review_staleness: createAssessPriorReviewStalenessTool(),
-        render_review_findings: createRenderReviewFindingsTool(),
-        write_review_result: createWriteReviewResultTool(projectRoot),
-        fetch_failed_run_logs: createFetchFailedRunLogsTool(),
-        fetch_gaze_ci_report: createFetchGazeCiReportTool(gazeStore),
-        assess_quality_gates: createAssessQualityGatesTool(createQualityGateDependencies(dependencies, gazeStore)),
-        capture_review_diff: createCaptureReviewDiffTool(createReviewDiffDependencies(projectRoot)),
-      },
-    }
-  },
+  ...V2Plugin.define({ id: "review-dispatch", setup: setupV2 }),
+  server: async (input) =>
+    buildReviewDispatchRegistry(input.worktree || input.directory, {
+      client: input.client,
+      appVersion: await resolveV1RuntimeVersion(),
+    }),
 } satisfies PluginModule
 
 export default ReviewDispatchPlugin

@@ -6,6 +6,7 @@ import { lstat, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os"
 import { basename, resolve } from "node:path"
 import { tool, type PluginInput, type PluginModule } from "@opencode-ai/plugin"
+import { Plugin as V2Plugin } from "@opencode/plugin"
 import { z } from "zod"
 import {
   DEFAULT_TIMEOUT_MILLISECONDS,
@@ -24,14 +25,22 @@ import {
   type PerTaskRetryRecord,
   type TimeoutDetails,
 } from "../../lib/agent-executor.js"
+import {
+  createV2ProbeClient,
+  executeAgentSessionV2,
+  readChildTranscriptV2,
+  resolveHostModelV2,
+  type V2SessionDomain,
+} from "../../lib/agent-executor-v2.js"
 import { classifyBranch } from "../../lib/branch-classification.js"
 import {
   boundFinalText,
   readChildTranscript,
   type FinalTextSource,
   type ReportDiagnostics,
+  type TranscriptSummary,
 } from "../../lib/report-recovery.js"
-import { resolveInheritedDeadline } from "../../lib/delegation-budget.js"
+import { resolveInheritedDeadline, type ProbeClient } from "../../lib/delegation-budget.js"
 import {
   ClassifierCascade,
   createClassifierCache,
@@ -75,6 +84,7 @@ import {
   postFeedbackReplies,
   postIssueComment,
   writeFeedbackTriageArtifact,
+  type FeedbackFailure,
   type FeedbackReplyDeps,
   readFeedbackIssueLabel,
 } from "../../lib/feedback-replies.js"
@@ -139,6 +149,8 @@ import {
   type SpecReviewGateRecord,
   type SpecReviewGateStatus,
   type SpecReviewIterationEntry,
+  type ToolFailure,
+  type ToolResult,
 } from "../../lib/uf-workflow-types.js"
 import {
   UNLEASH_EXIT_VARIANTS,
@@ -175,6 +187,22 @@ export type {
 export type ResolveBaseRefData = BaseRefResolution
 
 /**
+ * Core of the createResolveBaseRefTool tool, shared by the v1 and v2
+ * adapters: returns the success envelope with the resolution, or the
+ * NO_BASE_REF failure when no candidate resolves.
+ */
+async function ufWorkflowResolveBaseRef(exec: GitExec, cwd: string): Promise<ToolResult<ResolveBaseRefData>> {
+  const resolved = resolveBaseRefWithDivergence(exec, cwd)
+  if (!resolved) {
+    return failure(`No resolvable base ref found. Tried: ${BASE_REF_CANDIDATES.join(", ")}`, {
+      retryable: false,
+      code: "NO_BASE_REF",
+    })
+  }
+  return success(resolved)
+}
+
+/**
  * Factory that creates the resolve_base_ref tool with injectable
  * git executor and working directory for testability. Delegates base
  * resolution and divergence detection to the shared review-diff core.
@@ -188,20 +216,9 @@ export function createResolveBaseRefTool(exec: GitExec, cwd: string) {
       "HEAD SHA, and a diverged flag that is true when the base is NOT an " +
       "ancestor of HEAD (stale fork) -- do not diff against a diverged base; " +
       "fall back to uncommitted-local mode instead.",
-    execute: async () => {
-      const resolved = resolveBaseRefWithDivergence(exec, cwd)
-      if (!resolved) {
-        return {
-          output: JSON.stringify(
-            failure(
-              `No resolvable base ref found. Tried: ${BASE_REF_CANDIDATES.join(", ")}`,
-              { retryable: false, code: "NO_BASE_REF" },
-            ),
-          ),
-        }
-      }
-      return { output: JSON.stringify(success(resolved)) }
-    },
+    execute: async () => ({
+      output: JSON.stringify(await ufWorkflowResolveBaseRef(exec, cwd)),
+    }),
   })
 }
 
@@ -785,9 +802,11 @@ export function createCheckpointTool(
     /**
      * Plugin client for the delegation-budget ancestry walk (PTB-FR-004,
      * DE-001). Absent in tests that exercise only unbudgeted checkpoints;
-     * production always passes input.client.
+     * production always passes input.client. On v2 the structural probe
+     * client over the session domain (createV2ProbeClient) satisfies the
+     * same ProbeClient contract, so the budget walk is major-agnostic.
      */
-    readonly client?: PluginInput["client"]
+    readonly client?: PluginInput["client"] | ProbeClient
     /** Clock override for deterministic remaining-budget tests. */
     readonly now?: () => number
   } = {},
@@ -928,7 +947,7 @@ export function createCheckpointTool(
 
         const parsedPhase = parseToolInput(CheckpointPhaseInputSchema, { phase: args.phase })
         if (!parsedPhase.ok) {
-          return { output: parsedPhase.failureOutput }
+          return { output: JSON.stringify(parsedPhase.failure) }
         }
         const phaseRecord = parsedPhase.value.phase
 
@@ -1112,7 +1131,7 @@ export function createCheckpointTool(
           try {
             recordSpecReviewDecisionsToState(cwd, key, args.spec_review_decisions)
           } catch (err: unknown) {
-            return { output: failureFromError(err, "invalid_spec_review_decisions") }
+            return { output: JSON.stringify(failureFromError(err, "invalid_spec_review_decisions")) }
           }
         }
 
@@ -1238,7 +1257,7 @@ export function createCheckpointTool(
           ),
         }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "CHECKPOINT_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "CHECKPOINT_ERROR")) }
       }
     },
   })
@@ -1424,7 +1443,7 @@ export function createRecordHumanDecisionTool(
       try {
         const parsed = RecordHumanDecisionInputSchema.safeParse(args)
         if (!parsed.success) {
-          return { output: invalidInputOutput(parsed.error) }
+          return { output: JSON.stringify(invalidInputFailure(parsed.error)) }
         }
         const input = parsed.data
 
@@ -1489,7 +1508,7 @@ export function createRecordHumanDecisionTool(
         }
         return { output: JSON.stringify(success(entry)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "RECORD_HUMAN_DECISION_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "RECORD_HUMAN_DECISION_ERROR")) }
       }
     },
   })
@@ -1900,7 +1919,7 @@ export function createGitFetchTool(exec: GitExec, cwd: string) {
         exec(gitArgs, cwd)
         return { output: JSON.stringify(success({ success: true })) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "GIT_FETCH_ERROR", true) }
+        return { output: JSON.stringify(failureFromError(err, "GIT_FETCH_ERROR", true)) }
       }
     },
   })
@@ -1975,10 +1994,10 @@ export interface GitPushData {
  * HEAD) so a same-name tag cannot make the check ambiguous. When the
  * symbolic-ref probe itself fails, a second `rev-parse --git-dir` probe
  * distinguishes a detached HEAD from a git-level failure so the error
- * names the real cause. Returns the failure-output JSON, or null when
+ * names the real cause. Returns the failure envelope, or null when
  * HEAD is on `branch`.
  */
-function pushBranchMismatchOutput(exec: GitExec, cwd: string, branch: string): string | null {
+function pushBranchMismatchOutput(exec: GitExec, cwd: string, branch: string): ToolFailure | null {
   let current: string | null
   let branchProbeFailed = false
   try {
@@ -1999,12 +2018,10 @@ function pushBranchMismatchOutput(exec: GitExec, cwd: string, branch: string): s
     : current === null || current === ""
       ? "the checkout is on a detached HEAD"
       : `the checkout is on branch "${current.replace(/^refs\/heads\//, "")}"`
-  return JSON.stringify(
-    failure(`Refusing to push "${branch}": ${detail}`, {
-      retryable: false,
-      code: "BRANCH_MISMATCH",
-    }),
-  )
+  return failure(`Refusing to push "${branch}": ${detail}`, {
+    retryable: false,
+    code: "BRANCH_MISMATCH",
+  })
 }
 
 /**
@@ -2066,7 +2083,7 @@ export function createGitPushTool(exec: GitExec, cwd: string) {
     async execute(args) {
       const parsed = parseToolInput(GitPushInputSchema, args)
       if (!parsed.ok) {
-        return { output: parsed.failureOutput }
+        return { output: JSON.stringify(parsed.failure) }
       }
       const { branch, setUpstream } = parsed.value
       const remote = parsed.value.remote ?? "origin"
@@ -2074,7 +2091,7 @@ export function createGitPushTool(exec: GitExec, cwd: string) {
       try {
         const mismatch = pushBranchMismatchOutput(exec, cwd, branch)
         if (mismatch !== null) {
-          return { output: mismatch }
+          return { output: JSON.stringify(mismatch) }
         }
         const newSha = exec(["rev-parse", "HEAD"], cwd)
         // Push the verified commit, not HEAD, so a checkout switched
@@ -2108,7 +2125,7 @@ export function createGitPushTool(exec: GitExec, cwd: string) {
         const payload: GitPushData = warning === undefined ? data : { ...data, warning }
         return { output: JSON.stringify(success(payload)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "GIT_PUSH_ERROR", true) }
+        return { output: JSON.stringify(failureFromError(err, "GIT_PUSH_ERROR", true)) }
       }
     },
   })
@@ -2142,7 +2159,7 @@ export function createGitPushForceWithLeaseTool(exec: GitExec, cwd: string) {
     async execute(args) {
       const parsed = parseToolInput(GitPushForceWithLeaseInputSchema, args)
       if (!parsed.ok) {
-        return { output: parsed.failureOutput }
+        return { output: JSON.stringify(parsed.failure) }
       }
       const { branch } = parsed.value
       const remote = parsed.value.remote ?? "origin"
@@ -2150,7 +2167,7 @@ export function createGitPushForceWithLeaseTool(exec: GitExec, cwd: string) {
       try {
         const mismatch = pushBranchMismatchOutput(exec, cwd, branch)
         if (mismatch !== null) {
-          return { output: mismatch }
+          return { output: JSON.stringify(mismatch) }
         }
         let expected = ""
         let leaseArgs: string[]
@@ -2187,7 +2204,7 @@ export function createGitPushForceWithLeaseTool(exec: GitExec, cwd: string) {
         const data = pushReport(remote, ref, newSha, output, () => expected || null)
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "GIT_PUSH_FORCE_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "GIT_PUSH_FORCE_ERROR")) }
       }
     },
   })
@@ -2662,7 +2679,7 @@ export function createUnleashBranchGateTool(exec: GitExec, cwd: string, fileExis
         }
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "BRANCH_GATE_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "BRANCH_GATE_ERROR")) }
       }
     },
   })
@@ -2787,7 +2804,7 @@ export function createUnleashRouteDecisionTool(
       try {
         const parsedInput = parseToolInput(RouteDecisionInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const input = parsedInput.value
 
@@ -2904,7 +2921,7 @@ export function createUnleashRouteDecisionTool(
         }
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "ROUTE_DECISION_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "ROUTE_DECISION_ERROR")) }
       }
     },
   })
@@ -3088,7 +3105,7 @@ export function createUnleashResolveIssueTool(runner: GhRunner, cwd: string): Re
       try {
         const parsedInput = parseToolInput(ResolveIssueInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const input = parsedInput.value
 
@@ -3165,7 +3182,7 @@ export function createUnleashResolveIssueTool(runner: GhRunner, cwd: string): Re
         }
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "ISSUE_RESOLVE_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "ISSUE_RESOLVE_ERROR")) }
       }
     },
   })
@@ -3441,7 +3458,7 @@ export function createCheckoutPrHeadTool(exec: GitExec, gh: GhRunner, cwd: strin
         }
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "CHECKOUT_PR_HEAD_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "CHECKOUT_PR_HEAD_ERROR")) }
       }
     },
   })
@@ -4052,20 +4069,20 @@ export function createReviewHeadRootTool(
 // ---------------------------------------------------------------------------
 
 /** Render a zod validation failure as the feedback tools' invalid_input envelope. */
-function feedbackInvalidInput(error: z.ZodError): string {
+function feedbackInvalidInput(error: z.ZodError): FeedbackFailure {
   const details = error.issues
     .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
     .join("; ")
-  return JSON.stringify(feedbackFailure("invalid_input", details))
+  return feedbackFailure("invalid_input", details)
 }
 
 /** Render a thrown error as the feedback tools' failure envelope. */
-function feedbackErrorOutput(err: unknown): string {
+function feedbackErrorOutput(err: unknown): FeedbackFailure {
   if (err instanceof FeedbackOperationError) {
-    return JSON.stringify(feedbackFailure(err.code, err.message, err.retryable))
+    return feedbackFailure(err.code, err.message, err.retryable)
   }
   const message = err instanceof Error ? err.message : String(err)
-  return JSON.stringify(feedbackFailure("internal_error", message))
+  return feedbackFailure("internal_error", message)
 }
 
 /**
@@ -4096,12 +4113,12 @@ export function createPostFeedbackRepliesTool(deps: FeedbackReplyDeps): ReturnTy
     async execute(args) {
       const parsed = PostFeedbackRepliesInputSchema.safeParse(args)
       if (!parsed.success) {
-        return { output: feedbackInvalidInput(parsed.error) }
+        return { output: JSON.stringify(feedbackInvalidInput(parsed.error)) }
       }
       try {
         return { output: JSON.stringify(feedbackSuccess(postFeedbackReplies(parsed.data, deps))) }
       } catch (err: unknown) {
-        return { output: feedbackErrorOutput(err) }
+        return { output: JSON.stringify(feedbackErrorOutput(err)) }
       }
     },
   })
@@ -4128,12 +4145,12 @@ export function createFileFeedbackIssueTool(deps: FeedbackReplyDeps): ReturnType
     async execute(args) {
       const parsed = FileFeedbackIssueInputSchema.safeParse(args)
       if (!parsed.success) {
-        return { output: feedbackInvalidInput(parsed.error) }
+        return { output: JSON.stringify(feedbackInvalidInput(parsed.error)) }
       }
       try {
         return { output: JSON.stringify(feedbackSuccess(fileFeedbackIssue(parsed.data, deps))) }
       } catch (err: unknown) {
-        return { output: feedbackErrorOutput(err) }
+        return { output: JSON.stringify(feedbackErrorOutput(err)) }
       }
     },
   })
@@ -4165,12 +4182,12 @@ export function createPostIssueCommentTool(deps: FeedbackReplyDeps): ReturnType<
     async execute(args) {
       const parsed = PostIssueCommentInputSchema.safeParse(args)
       if (!parsed.success) {
-        return { output: feedbackInvalidInput(parsed.error) }
+        return { output: JSON.stringify(feedbackInvalidInput(parsed.error)) }
       }
       try {
         return { output: JSON.stringify(feedbackSuccess(postIssueComment(parsed.data, deps))) }
       } catch (err: unknown) {
-        return { output: feedbackErrorOutput(err) }
+        return { output: JSON.stringify(feedbackErrorOutput(err)) }
       }
     },
   })
@@ -4198,12 +4215,12 @@ export function createCreateChildIssueTool(deps: FeedbackReplyDeps): ReturnType<
     async execute(args) {
       const parsed = CreateChildIssueInputSchema.safeParse(args)
       if (!parsed.success) {
-        return { output: feedbackInvalidInput(parsed.error) }
+        return { output: JSON.stringify(feedbackInvalidInput(parsed.error)) }
       }
       try {
         return { output: JSON.stringify(feedbackSuccess(createChildIssue(parsed.data, deps))) }
       } catch (err: unknown) {
-        return { output: feedbackErrorOutput(err) }
+        return { output: JSON.stringify(feedbackErrorOutput(err)) }
       }
     },
   })
@@ -4244,12 +4261,12 @@ export function createWriteFeedbackTriageArtifactTool(deps: FeedbackReplyDeps): 
     async execute(args) {
       const parsed = WriteFeedbackTriageArtifactInputSchema.safeParse(args)
       if (!parsed.success) {
-        return { output: feedbackInvalidInput(parsed.error) }
+        return { output: JSON.stringify(feedbackInvalidInput(parsed.error)) }
       }
       try {
         return { output: JSON.stringify(feedbackSuccess(writeFeedbackTriageArtifact(parsed.data, deps))) }
       } catch (err: unknown) {
-        return { output: feedbackErrorOutput(err) }
+        return { output: JSON.stringify(feedbackErrorOutput(err)) }
       }
     },
   })
@@ -4312,7 +4329,7 @@ export function createResolveAcceptedReviewThreadsTool(deps: ReviewThreadsToolDe
     args: ResolveAcceptedThreadsInputSchema.shape,
     async execute(args) {
       const parsed = ResolveAcceptedThreadsInputSchema.safeParse(args)
-      if (!parsed.success) return { output: feedbackInvalidInput(parsed.error) }
+      if (!parsed.success) return { output: JSON.stringify(feedbackInvalidInput(parsed.error)) }
       try {
         const data = parsed.data
         // DE-005: the tool derives the authenticated login itself so the
@@ -4342,7 +4359,7 @@ export function createResolveAcceptedReviewThreadsTool(deps: ReviewThreadsToolDe
         const unresolvedThreads = fetchUnresolvedCount(deps, data.repo, data.pr_number)
         return { output: JSON.stringify(success({ ...result, unresolved_threads: unresolvedThreads })) }
       } catch (err: unknown) {
-        return { output: feedbackErrorOutput(err) }
+        return { output: JSON.stringify(feedbackErrorOutput(err)) }
       }
     },
   })
@@ -4356,13 +4373,13 @@ export function createFetchUnresolvedThreadCountTool(deps: ReviewThreadsToolDeps
     args: FetchUnresolvedCountInputSchema.shape,
     async execute(args) {
       const parsed = FetchUnresolvedCountInputSchema.safeParse(args)
-      if (!parsed.success) return { output: feedbackInvalidInput(parsed.error) }
+      if (!parsed.success) return { output: JSON.stringify(feedbackInvalidInput(parsed.error)) }
       try {
         const count = fetchUnresolvedCount(deps, parsed.data.repo, parsed.data.pr_number)
         if (count === null) return { output: JSON.stringify(success({ count: "unknown" as const, warning: "thread count fetch failed" })) }
         return { output: JSON.stringify(success({ count })) }
       } catch (err: unknown) {
-        return { output: feedbackErrorOutput(err) }
+        return { output: JSON.stringify(feedbackErrorOutput(err)) }
       }
     },
   })
@@ -4376,12 +4393,12 @@ export function createResolveReviewThreadTool(deps: ReviewThreadsToolDeps): Retu
     args: ResolveOneThreadInputSchema.shape,
     async execute(args) {
       const parsed = ResolveOneThreadInputSchema.safeParse(args)
-      if (!parsed.success) return { output: feedbackInvalidInput(parsed.error) }
+      if (!parsed.success) return { output: JSON.stringify(feedbackInvalidInput(parsed.error)) }
       try {
         const result = resolveThreadDeterministic(deps, parsed.data.thread_id)
         return { output: JSON.stringify(success(result)) }
       } catch (err: unknown) {
-        return { output: feedbackErrorOutput(err) }
+        return { output: JSON.stringify(feedbackErrorOutput(err)) }
       }
     },
   })
@@ -4408,7 +4425,7 @@ export function createFindBackstopCandidatesTool(deps: ReviewThreadsToolDeps): R
     args: FindBackstopCandidatesInputSchema.shape,
     async execute(args) {
       const parsed = FindBackstopCandidatesInputSchema.safeParse(args)
-      if (!parsed.success) return { output: feedbackInvalidInput(parsed.error) }
+      if (!parsed.success) return { output: JSON.stringify(feedbackInvalidInput(parsed.error)) }
       try {
         const data = parsed.data
         const headSha = fetchPrHeadSha(deps, data.repo, data.pr_number)
@@ -4457,7 +4474,7 @@ export function createFindBackstopCandidatesTool(deps: ReviewThreadsToolDeps): R
         const candidates = findBackstopCandidates(threads, approved, threadAuthorByCommentId)
         return { output: JSON.stringify(success({ candidates, warnings })) }
       } catch (err: unknown) {
-        return { output: feedbackErrorOutput(err) }
+        return { output: JSON.stringify(feedbackErrorOutput(err)) }
       }
     },
   })
@@ -4724,13 +4741,29 @@ export interface DelegateCommandData {
   provenance: InvocationProvenance
   /** Child session response text. */
   text: string
+  /**
+   * Todos diagnostic (UF-FR-010 / D4): present only when the plugin setup
+   * observed the host tool list without any TODO_TOOL_NAMES alias -- v2
+   * hides the todo tool behind experimental.todo. Carries the canonical
+   * message naming the missing tool, the config fix, and the uf doctor
+   * pointer. Absent when the host provides the tool or the list was
+   * unreadable, so pre-change envelopes stay byte-identical on that path
+   * (UF-FR-008/009 cross-major envelope equivalence).
+   */
+  todos_diagnostic?: string
 }
 
 /**
  * Injected session and I/O dependencies for uf_delegate_command, mirroring
  * InvokeAgentDependencies so tests never touch a real client or filesystem.
+ * The v1 branch requires the OpenCode client; the v2 branch (port
+ * port-uf-workflow-v1-v2 D1/D2) substitutes the v2 session and model
+ * domains captured at plugin setup. Both branches run the same core —
+ * only the host-session operations (model resolution, child sessions,
+ * transcript recovery, provider limits) route through their major's
+ * executor. Narrow on `deps.session !== undefined` to select the branch.
  */
-export interface DelegateCommandDependencies {
+export interface DelegateCommandV1Dependencies {
   /** OpenCode client used for host model resolution and child session lifecycle. */
   readonly client: PluginInput["client"]
   /** Reads UTF-8 text from an absolute path (command-file input). */
@@ -4749,7 +4782,45 @@ export interface DelegateCommandDependencies {
    * convention.
    */
   readonly modelMatrix: ModelMatrixSelectionDependencies
+  /**
+   * Todos diagnostic captured at plugin setup (UF-FR-010 / D4): the
+   * canonical message rendered in the success envelope's todos_diagnostic
+   * field when the host tool list lacks every TODO_TOOL_NAMES alias -- v2
+   * hides the todo tool behind experimental.todo. Absent or null when the
+   * host provides the tool (v1 always does today) or the list was
+   * unreadable; the field renders only on an observed absence.
+   */
+  readonly todosDiagnostic?: string | null
 }
+
+/** v2 session/model-domain branch of the delegation dependencies (D1/D2). */
+export type DelegateCommandV2Dependencies = Omit<DelegateCommandV1Dependencies, "client"> & {
+  /** Absent on the v2 branch; host operations run through `session`. */
+  readonly client?: undefined
+  /** v2 session domain captured at plugin setup. */
+  readonly session: V2SessionDomain
+  /** v2 model domain for the declared-limits lookup; optional and fail-open. */
+  readonly model?: V2ModelDomain
+}
+
+/** Discriminated delegation dependencies: v1 client or v2 domains. */
+export type DelegateCommandDependencies = DelegateCommandV1Dependencies | DelegateCommandV2Dependencies
+
+/** v2 model domain from the plugin Context (provider/model catalog). */
+export type V2ModelDomain = V2Plugin.Context["model"]
+
+/**
+ * Host binding the shared registry builder threads into the two
+ * client-dependent tools: the v1 plugin client (server path) or the v2
+ * session/model domains captured once at plugin setup (D1). Both branches
+ * run the identical tool cores; only host-session operations — budget
+ * probes, model resolution, child sessions, transcript recovery, provider
+ * limits — route through their major's executor. Narrow on
+ * `host.session !== undefined` to select the branch.
+ */
+export type UfWorkflowHostBinding =
+  | { readonly client: PluginInput["client"]; readonly session?: undefined; readonly model?: undefined }
+  | { readonly client?: undefined; readonly session: V2SessionDomain; readonly model?: V2ModelDomain }
 
 /**
  * Parent-session context the classifier agent-engine spawn binds for each
@@ -5028,45 +5099,43 @@ function resolveRepoRelative(cwd: string, relativePath: string): string | null {
 }
 
 /** Standard INVALID_INPUT failure envelope for zod validation issues. */
-function invalidInputOutput(error: z.ZodError): string {
+function invalidInputFailure(error: z.ZodError): ToolFailure {
   const details = error.issues
     .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
     .join("; ")
-  return JSON.stringify(failure(details, { retryable: false, code: "INVALID_INPUT" }))
+  return failure(details, { retryable: false, code: "INVALID_INPUT" })
 }
 
 /** Parse tool input against a zod schema. Returns the parsed value, or the
- * standard INVALID_INPUT failure-envelope JSON when validation fails. */
+ * standard INVALID_INPUT failure envelope when validation fails. */
 function parseToolInput<T extends z.ZodTypeAny>(
   schema: T,
   args: unknown,
-): { ok: true; value: z.infer<T> } | { ok: false; failureOutput: string } {
+): { ok: true; value: z.infer<T> } | { ok: false; failure: ToolFailure } {
   const parsed = schema.safeParse(args)
   if (parsed.success) {
     return { ok: true, value: parsed.data }
   }
-  return { ok: false, failureOutput: invalidInputOutput(parsed.error) }
+  return { ok: false, failure: invalidInputFailure(parsed.error) }
 }
 
 /** Resolve a repo-relative tool parameter with the standard
- * traversal-failure envelope: the absolute path, or the failure-output JSON
+ * traversal-failure envelope: the absolute path, or the failure envelope
  * when the resolved path escapes the repository root. */
 function resolveToolParam(
   cwd: string,
   value: string,
   subject: string,
   code: string,
-): { ok: true; abs: string } | { ok: false; failureOutput: string } {
+): { ok: true; abs: string } | { ok: false; failure: ToolFailure } {
   const abs = resolveRepoRelative(cwd, value)
   if (abs === null) {
     return {
       ok: false,
-      failureOutput: JSON.stringify(
-        failure(`Path traversal blocked: ${subject} resolves outside the repository root`, {
-          retryable: false,
-          code,
-        }),
-      ),
+      failure: failure(`Path traversal blocked: ${subject} resolves outside the repository root`, {
+        retryable: false,
+        code,
+      }),
     }
   }
   return { ok: true, abs }
@@ -5104,7 +5173,7 @@ const SKILL_ROOTS = [".opencode/skills"] as const
  * — no content is read (the child loads the skill or runs the script
  * through its own tooling). Returns the resolved repo-relative reference
  * for the prompt directive (task 1.4) and the audit trail (task 1.5), or
- * the failure-output JSON (SKILL_TRAVERSAL / SKILL_NOT_FOUND, both
+ * the failure envelope (SKILL_TRAVERSAL / SKILL_NOT_FOUND, both
  * non-retryable) naming the searched locations.
  */
 function resolveSkillReference(
@@ -5112,7 +5181,7 @@ function resolveSkillReference(
   skill: string,
   fileExists: FileExists,
   isDirectory: (path: string) => boolean = defaultIsDirectory,
-): { ok: true; resolved: string } | { ok: false; failureOutput: string } {
+): { ok: true; resolved: string } | { ok: false; failure: ToolFailure } {
   // A path-form reference must name a file: a directory is not a script.
   const isFileReference = (abs: string): boolean => fileExists(abs) && !isDirectory(abs)
   const remediation =
@@ -5123,13 +5192,11 @@ function resolveSkillReference(
     // reference; name the file that defines it or record the reason.
     return {
       ok: false,
-      failureOutput: JSON.stringify(
-        failure(
-          `Skill reference "${skill}" does not resolve: commands and make targets are not ` +
-            "skill references. Reference the script file that defines the procedure " +
-            `(e.g. Makefile) or record skill_absent_reason naming the command. ${remediation}`,
-          { retryable: false, code: "SKILL_NOT_FOUND" },
-        ),
+      failure: failure(
+        `Skill reference "${skill}" does not resolve: commands and make targets are not ` +
+          "skill references. Reference the script file that defines the procedure " +
+          `(e.g. Makefile) or record skill_absent_reason naming the command. ${remediation}`,
+        { retryable: false, code: "SKILL_NOT_FOUND" },
       ),
     }
   }
@@ -5153,11 +5220,9 @@ function resolveSkillReference(
     ].join(", ")
     return {
       ok: false,
-      failureOutput: JSON.stringify(
-        failure(
-          `Skill reference "${skill}" does not resolve. Searched: ${searchedLocations}. ${remediation}`,
-          { retryable: false, code: "SKILL_NOT_FOUND" },
-        ),
+      failure: failure(
+        `Skill reference "${skill}" does not resolve. Searched: ${searchedLocations}. ${remediation}`,
+        { retryable: false, code: "SKILL_NOT_FOUND" },
       ),
     }
   }
@@ -5165,16 +5230,14 @@ function resolveSkillReference(
   // guard (the command_path / expected_artifact precedent).
   const pathParam = resolveToolParam(cwd, skill, "skill", "SKILL_TRAVERSAL")
   if (!pathParam.ok) {
-    return { ok: false, failureOutput: pathParam.failureOutput }
+    return { ok: false, failure: pathParam.failure }
   }
   if (!isFileReference(pathParam.abs)) {
     return {
       ok: false,
-      failureOutput: JSON.stringify(
-        failure(
-          `Skill reference "${skill}" does not resolve. Searched: ${skill} (repo-relative path). ${remediation}`,
-          { retryable: false, code: "SKILL_NOT_FOUND" },
-        ),
+      failure: failure(
+        `Skill reference "${skill}" does not resolve. Searched: ${skill} (repo-relative path). ${remediation}`,
+        { retryable: false, code: "SKILL_NOT_FOUND" },
       ),
     }
   }
@@ -5249,9 +5312,9 @@ function renderPackDirective(pack: string): string {
 }
 
 /** Standard catch-all failure envelope from a thrown unknown error. */
-function failureFromError(err: unknown, code: string, retryable = false): string {
+function failureFromError(err: unknown, code: string, retryable = false): ToolFailure {
   const msg = err instanceof Error ? err.message : String(err)
-  return JSON.stringify(failure(msg, { retryable, code }))
+  return failure(msg, { retryable, code })
 }
 
 /**
@@ -5303,6 +5366,37 @@ export async function recoverReport(
 ): Promise<DelegateReportRecovery> {
   const transcript =
     result.childSessionID !== undefined ? await readChildTranscript(client, result.childSessionID, directory) : null
+  return assembleReportRecovery(result, elapsedMs, transcript)
+}
+
+/**
+ * v2 twin of recoverReport: identical assembly over the v2 session
+ * domain's context endpoint (readChildTranscriptV2 maps messages so
+ * summarizeTranscript runs unchanged). Like the v1 original, everything
+ * fails open — an unreadable transcript leaves its fields null without
+ * touching the error itself.
+ *
+ * @param session v2 session domain of the parent plugin context.
+ * @param result The executor's failed result.
+ * @param elapsedMs Milliseconds from the executor call to its result.
+ * @returns The final text, its source, and the report diagnostics.
+ */
+export async function recoverReportV2(
+  session: V2SessionDomain,
+  result: InvokeAgentResult,
+  elapsedMs: number,
+): Promise<DelegateReportRecovery> {
+  const transcript =
+    result.childSessionID !== undefined ? await readChildTranscriptV2(session, result.childSessionID) : null
+  return assembleReportRecovery(result, elapsedMs, transcript)
+}
+
+/** Shared recovery assembly both majors' readers feed (D2: one core). */
+function assembleReportRecovery(
+  result: InvokeAgentResult,
+  elapsedMs: number,
+  transcript: TranscriptSummary | null,
+): DelegateReportRecovery {
   const fromResponse = boundFinalText(result.text)
   const fromTranscript =
     fromResponse === null && transcript?.last_assistant_text != null
@@ -5457,54 +5551,78 @@ async function phaseTaskCountForDelegation(
 /**
  * Production classifier agent-engine spawn (model-matrix-delegation design
  * D5, MM-FR-005): runs the hidden model-matrix-classifier subagent through
- * the shared executeAgentSession session path with the invocation's
- * parent-session context. The classifier child inherits the session model
- * hierarchy — the spawn resolves the host model for its own child session,
- * independent of the delegation's selection — and any failure here rejects
- * the seam so the cascade records an agent-engine fallback (classification
- * never blocks delegation). read_only marks the least-privilege
- * investigator; the agent file itself denies edit/bash/webfetch.
+ * the shared session path with the invocation's parent-session context.
+ * The classifier child inherits the session model hierarchy — the spawn
+ * resolves the host model for its own child session, independent of the
+ * delegation's selection — and any failure here rejects the seam so the
+ * cascade records an agent-engine fallback (classification never blocks
+ * delegation). read_only marks the least-privilege investigator; the agent
+ * file itself denies edit/bash/webfetch. Dual-entry (D1/D2): the v1 branch
+ * runs resolveHostModel/executeAgentSession over the plugin client; the v2
+ * branch runs their v2 twins over the session domain — identical
+ * provenance either way.
  */
 async function spawnClassifierAgentSession(
-  client: PluginInput["client"],
+  hostBinding: UfWorkflowHostBinding,
   context: ClassifierSpawnContext,
   agent: string,
   prompt: string,
   signal: AbortSignal,
 ): Promise<string> {
-  const host = await resolveHostModel(
-    {
-      client,
-      sessionID: context.sessionID,
-      messageID: context.messageID,
-      directory: context.directory,
-    },
-    signal,
-  )
-  const result = await executeAgentSession(
-    {
-      client,
-      sessionID: context.sessionID,
-      directory: context.directory,
-      parentAbort: signal,
-      timeoutMilliseconds: DEFAULT_TIMEOUT_MILLISECONDS,
-    },
+  const host =
+    hostBinding.session !== undefined
+      ? await resolveHostModelV2(hostBinding.session, context.sessionID, context.messageID, signal)
+      : await resolveHostModel(
+          {
+            client: hostBinding.client,
+            sessionID: context.sessionID,
+            messageID: context.messageID,
+            directory: context.directory,
+          },
+          signal,
+        )
+  const provenance: InvocationProvenance = {
     agent,
-    prompt,
-    host.identity,
-    host.variant,
-    true,
-    {
-      agent,
-      requested_model: null,
-      requested_variant: null,
-      resolved_parent_model: host.identity.combined,
-      resolved_parent_variant: host.variant ?? null,
-      reported_child_model: null,
-      model_mismatch: false,
-      read_only: true,
-    },
-  )
+    requested_model: null,
+    requested_variant: null,
+    resolved_parent_model: host.identity.combined,
+    resolved_parent_variant: host.variant ?? null,
+    reported_child_model: null,
+    model_mismatch: false,
+    read_only: true,
+  }
+  const result =
+    hostBinding.session !== undefined
+      ? await executeAgentSessionV2(
+          {
+            session: hostBinding.session,
+            sessionID: context.sessionID,
+            directory: context.directory,
+            parentAbort: signal,
+            timeoutMilliseconds: DEFAULT_TIMEOUT_MILLISECONDS,
+          },
+          agent,
+          prompt,
+          host.identity,
+          host.variant,
+          true,
+          provenance,
+        )
+      : await executeAgentSession(
+          {
+            client: hostBinding.client,
+            sessionID: context.sessionID,
+            directory: context.directory,
+            parentAbort: signal,
+            timeoutMilliseconds: DEFAULT_TIMEOUT_MILLISECONDS,
+          },
+          agent,
+          prompt,
+          host.identity,
+          host.variant,
+          true,
+          provenance,
+        )
   if (result.status !== "success" || result.error !== null) {
     throw new Error(
       `classifier agent run ended with status "${result.status}"` +
@@ -5642,6 +5760,49 @@ async function defaultModelLimits(
 }
 
 /**
+ * v2 twin of defaultModelLimits (port port-uf-workflow-v1-v2, D1/D2):
+ * the declared-limits lookup through the v2 model domain's
+ * model.list({ location: { directory } }) catalog instead of the v1
+ * client's config.providers endpoint. Semantics are identical to the v1
+ * original: keyed by the combined `provider/model` identity, malformed
+ * limit entries skipped (a garbage declaration is treated as no
+ * declaration), and any lookup failure fails OPEN (empty map) so the
+ * gate can never block or stall delegation on an unavailable catalog.
+ * An absent model domain (setup context without one) also fails open.
+ * @param model The v2 model domain of the parent plugin context, if any.
+ * @param directory The delegation's working directory.
+ * @returns Declared model limits keyed by `provider/model` identity.
+ */
+async function defaultModelLimitsV2(
+  model: V2ModelDomain | undefined,
+  directory: string,
+): Promise<Readonly<Record<string, ModelLimits>>> {
+  if (model === undefined) {
+    return {}
+  }
+  try {
+    const response = await model.list({ location: { directory } })
+    const limits: Record<string, ModelLimits> = {}
+    for (const entry of response.data ?? []) {
+      const limit = entry?.limit
+      if (
+        limit === undefined ||
+        !Number.isFinite(limit.context) ||
+        !Number.isFinite(limit.output) ||
+        limit.context <= 0 ||
+        limit.output < 0
+      ) {
+        continue
+      }
+      limits[`${entry.providerID}/${entry.id}`] = { context: limit.context, output: limit.output }
+    }
+    return limits
+  } catch {
+    return {}
+  }
+}
+
+/**
  * Factory that creates the uf_delegate_command tool with injectable git
  * executor, working directory, and session/I/O dependencies for
  * testability.
@@ -5752,7 +5913,16 @@ export function createDelegateCommandTool(
   // optional with the fail-open production default above (client provider
   // config through the OpenCode client).
   const fetchModelLimits: (directory: string) => Promise<Readonly<Record<string, ModelLimits>>> =
-    deps.modelMatrix.modelLimits ?? ((directory) => defaultModelLimits(deps.client, directory))
+    deps.modelMatrix.modelLimits ??
+    ((directory) =>
+      deps.session !== undefined
+        ? defaultModelLimitsV2(deps.model, directory)
+        : defaultModelLimits(deps.client, directory))
+  // UF-FR-010 / D4: the setup-time todos diagnostic rides the success
+  // envelope only when the plugin setup observed a host whose tool list
+  // lacks the todo tool; null (the default) keeps the envelope
+  // byte-identical to the pre-diagnostic shape.
+  const todosDiagnostic = deps.todosDiagnostic ?? null
   return tool({
     description:
       "Delegate a command or task to a content agent (default cobalt-crush-dev) in a " +
@@ -5767,7 +5937,10 @@ export function createDelegateCommandTool(
       "rejected — use invoke_agent for review invocations. Orchestrator-relayed " +
       "human decisions (human_decisions) are appended to the human-decision record " +
       "at spawn time, before the child session runs; the stamped decision_ids " +
-      "return in the success envelope's human_decision_ids.",
+      "return in the success envelope's human_decision_ids. When the host's todo " +
+      "tool is missing (v2 without experimental.todo), the success envelope also " +
+      "carries todos_diagnostic naming the missing tool and the config fix; all " +
+      "tools stay registered.",
     args: {
       agent: DelegateCommandInputSchema.shape.agent.describe(
         "Content agent to delegate to (default cobalt-crush-dev). Reviewer agents (divisor-*) are rejected; dispatch them via invoke_agent.",
@@ -5860,7 +6033,7 @@ export function createDelegateCommandTool(
               ),
             }
           }
-          return { output: invalidInputOutput(parsed.error) }
+          return { output: JSON.stringify(invalidInputFailure(parsed.error)) }
         }
         const input = parsed.data
 
@@ -5902,7 +6075,7 @@ export function createDelegateCommandTool(
         if (input.skill !== undefined) {
           const skillRef = resolveSkillReference(cwd, input.skill, deps.fileExists, deps.isDirectory)
           if (!skillRef.ok) {
-            return { output: skillRef.failureOutput }
+            return { output: JSON.stringify(skillRef.failure) }
           }
           resolvedSkill = skillRef.resolved
         }
@@ -5919,7 +6092,7 @@ export function createDelegateCommandTool(
             "COMMAND_PATH_TRAVERSAL"
           )
           if (!commandPathParam.ok) {
-            return { output: commandPathParam.failureOutput }
+            return { output: JSON.stringify(commandPathParam.failure) }
           }
           const commandAbs = commandPathParam.abs
           let text: string
@@ -5960,7 +6133,7 @@ export function createDelegateCommandTool(
             "EXPECTED_ARTIFACT_TRAVERSAL"
           )
           if (!artifactPathParam.ok) {
-            return { output: artifactPathParam.failureOutput }
+            return { output: JSON.stringify(artifactPathParam.failure) }
           }
           const artifactAbs = artifactPathParam.abs
           artifact = { relative: input.expected_artifact, absolute: artifactAbs }
@@ -6147,15 +6320,18 @@ export function createDelegateCommandTool(
         } else {
           let host: Awaited<ReturnType<typeof resolveHostModel>>
           try {
-            host = await resolveHostModel(
-              {
-                client: deps.client,
-                sessionID: context.sessionID,
-                messageID: context.messageID,
-                directory: context.directory,
-              },
-              context.abort,
-            )
+            host =
+              deps.session !== undefined
+                ? await resolveHostModelV2(deps.session, context.sessionID, context.messageID, context.abort)
+                : await resolveHostModel(
+                    {
+                      client: deps.client,
+                      sessionID: context.sessionID,
+                      messageID: context.messageID,
+                      directory: context.directory,
+                    },
+                    context.abort,
+                  )
           } catch (err: unknown) {
             if (context.abort.aborted) {
               return {
@@ -6177,7 +6353,7 @@ export function createDelegateCommandTool(
                 ),
               }
             }
-            return { output: failureFromError(err, "HOST_MODEL_UNAVAILABLE", true) }
+            return { output: JSON.stringify(failureFromError(err, "HOST_MODEL_UNAVAILABLE", true)) }
           }
           childModel = host.identity
           childVariant = host.variant
@@ -6293,39 +6469,96 @@ export function createDelegateCommandTool(
               }
             : null
         const executorStartedAt = Date.now()
+        // Dual-entry (D1/D2): the executor path follows the branch this
+        // delegation was invoked on — v1 through the plugin client, v2
+        // through the session domain. The per-task v2 branch binds the
+        // structural probe client (budget walk) and routes each child
+        // attempt through the v2 executor; everything around the call —
+        // prompt, selection, provenance, recovery — is major-agnostic.
         const result = await (perTaskDelegation === null
-          ? executeAgentSession(
-              {
-                client: deps.client,
-                sessionID: context.sessionID,
-                directory: context.directory,
-                parentAbort: context.abort,
-                timeoutMilliseconds: input.timeout ?? DEFAULT_TIMEOUT_MILLISECONDS,
-                idleTimeoutMilliseconds: input.idle_timeout ?? DEFAULT_DELEGATE_IDLE_TIMEOUT_MS,
-                stormThreshold: storm.threshold,
-              },
-              input.agent,
-              promptText,
-              childModel,
-              childVariant,
-              false,
-              provenance,
-            )
+          ? deps.session !== undefined
+            ? executeAgentSessionV2(
+                {
+                  session: deps.session,
+                  sessionID: context.sessionID,
+                  directory: context.directory,
+                  parentAbort: context.abort,
+                  timeoutMilliseconds: input.timeout ?? DEFAULT_TIMEOUT_MILLISECONDS,
+                  idleTimeoutMilliseconds: input.idle_timeout ?? DEFAULT_DELEGATE_IDLE_TIMEOUT_MS,
+                  stormThreshold: storm.threshold,
+                },
+                input.agent,
+                promptText,
+                childModel,
+                childVariant,
+                false,
+                provenance,
+              )
+            : executeAgentSession(
+                {
+                  client: deps.client,
+                  sessionID: context.sessionID,
+                  directory: context.directory,
+                  parentAbort: context.abort,
+                  timeoutMilliseconds: input.timeout ?? DEFAULT_TIMEOUT_MILLISECONDS,
+                  idleTimeoutMilliseconds: input.idle_timeout ?? DEFAULT_DELEGATE_IDLE_TIMEOUT_MS,
+                  stormThreshold: storm.threshold,
+                },
+                input.agent,
+                promptText,
+                childModel,
+                childVariant,
+                false,
+                provenance,
+              )
           : executePerTaskDelegation(
-              {
-                client: deps.client,
-                sessionID: context.sessionID,
-                directory: context.directory,
-                parentAbort: context.abort,
-                timeoutMilliseconds: input.timeout ?? DEFAULT_TIMEOUT_MILLISECONDS,
-                // The wrapper owns idle precedence (PTB-FR-002): an
-                // explicit window wins, else the budgeted ancestor's
-                // registered window, else the fallback above — so the
-                // delegation default is passed as fallbackIdleMs, not
-                // baked in here.
-                idleTimeoutMilliseconds: input.idle_timeout,
-                stormThreshold: storm.threshold,
-              },
+              deps.session !== undefined
+                ? {
+                    sessionID: context.sessionID,
+                    directory: context.directory,
+                    parentAbort: context.abort,
+                    timeoutMilliseconds: input.timeout ?? DEFAULT_TIMEOUT_MILLISECONDS,
+                    // The wrapper owns idle precedence (PTB-FR-002): an
+                    // explicit window wins, else the budgeted ancestor's
+                    // registered window, else the fallback above — so the
+                    // delegation default is passed as fallbackIdleMs, not
+                    // baked in here.
+                    idleTimeoutMilliseconds: input.idle_timeout,
+                    stormThreshold: storm.threshold,
+                    probeClient: createV2ProbeClient(deps.session),
+                    runAttempt: (
+                      attemptDeps,
+                      attemptAgent,
+                      attemptPrompt,
+                      attemptModel,
+                      attemptVariant,
+                      attemptReadOnly,
+                      attemptProvenance,
+                    ) =>
+                      executeAgentSessionV2(
+                        { session: deps.session, ...attemptDeps },
+                        attemptAgent,
+                        attemptPrompt,
+                        attemptModel,
+                        attemptVariant,
+                        attemptReadOnly,
+                        attemptProvenance,
+                      ),
+                  }
+                : {
+                    client: deps.client,
+                    sessionID: context.sessionID,
+                    directory: context.directory,
+                    parentAbort: context.abort,
+                    timeoutMilliseconds: input.timeout ?? DEFAULT_TIMEOUT_MILLISECONDS,
+                    // The wrapper owns idle precedence (PTB-FR-002): an
+                    // explicit window wins, else the budgeted ancestor's
+                    // registered window, else the fallback above — so the
+                    // delegation default is passed as fallbackIdleMs, not
+                    // baked in here.
+                    idleTimeoutMilliseconds: input.idle_timeout,
+                    stormThreshold: storm.threshold,
+                  },
               input.agent,
               promptText,
               childModel,
@@ -6345,7 +6578,9 @@ export function createDelegateCommandTool(
           // resume state the timeout path emits.
           const recovery =
             result.error !== null && REPORT_RECOVERY_CODES.has(result.error.code)
-              ? await recoverReport(deps.client, context.directory, result, Date.now() - executorStartedAt)
+              ? await (deps.session !== undefined
+                  ? recoverReportV2(deps.session, result, Date.now() - executorStartedAt)
+                  : recoverReport(deps.client, context.directory, result, Date.now() - executorStartedAt))
               : null
           const abortResume =
             result.message_error_name === "MessageAbortedError" && input.command_path !== undefined
@@ -6550,10 +6785,11 @@ export function createDelegateCommandTool(
           usage: result.usage,
           provenance: result.provenance,
           text: result.text,
+          ...(todosDiagnostic === null ? {} : { todos_diagnostic: todosDiagnostic }),
         }
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "DELEGATE_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "DELEGATE_ERROR")) }
       }
     },
   })
@@ -6634,6 +6870,16 @@ export interface UnleashDetectResumeData {
     readonly iteration: number
     readonly verdict: string
   }
+  /**
+   * Todos diagnostic (UF-FR-010 / D4): present only when the plugin setup
+   * observed the host tool list without any TODO_TOOL_NAMES alias -- v2
+   * hides the todo tool behind experimental.todo. Carries the canonical
+   * message naming the missing tool, the config fix, and the uf doctor
+   * pointer. Absent when the host provides the tool or the list was
+   * unreadable, so pre-change envelopes stay byte-identical on that path
+   * (UF-FR-008/009 cross-major envelope equivalence).
+   */
+  readonly todos_diagnostic?: string
 }
 
 /**
@@ -6647,6 +6893,13 @@ export interface DetectResumeDependencies {
   readonly fileExists: FileExists
   /** Lists file names in a directory (the flat dispatch artifact store). */
   readonly readDir: (path: string) => Promise<readonly string[]>
+  /**
+   * Todos diagnostic captured at plugin setup (UF-FR-010 / D4): rendered
+   * in the success envelope's todos_diagnostic field only when the host
+   * tool list lacks every TODO_TOOL_NAMES alias -- v2 hides the todo tool
+   * behind experimental.todo. Absent or null renders nothing.
+   */
+  readonly todosDiagnostic?: string | null
 }
 
 /** zod-validated input contract for uf_unleash_detect_resume. */
@@ -6943,6 +7196,11 @@ export function createUnleashDetectResumeTool(
   cwd: string,
   deps: DetectResumeDependencies,
 ): ReturnType<typeof tool> {
+  // UF-FR-010 / D4: the setup-time todos diagnostic rides the success
+  // envelope only when the plugin setup observed a host whose tool list
+  // lacks the todo tool; null (the default) keeps the envelope
+  // byte-identical to the pre-diagnostic shape.
+  const todosDiagnostic = deps.todosDiagnostic ?? null
   return tool({
     description:
       "Resumability detection for /uf.unleash: probes feature-dir artifacts " +
@@ -6967,7 +7225,10 @@ export function createUnleashDetectResumeTool(
       "checkpoint_claims exposes implement and quick_pre_flight individually " +
       "so a resumed run can skip the delegation while still running the " +
       "pending gate. " +
-      "Auto-checkpoints resumability-detection on success.",
+      "Auto-checkpoints resumability-detection on success. When the host's todo " +
+      "tool is missing (v2 without experimental.todo), the success envelope also " +
+      "carries todos_diagnostic naming the missing tool and the config fix; all " +
+      "tools stay registered.",
     args: {
       feature_dir: DetectResumeInputSchema.shape.feature_dir.describe(
         "Feature directory relative to the repo root (e.g. openspec/changes/name/ or specs/018-name/), as returned by uf_unleash_branch_gate. Omitted for the quick tier.",
@@ -6980,7 +7241,7 @@ export function createUnleashDetectResumeTool(
       try {
         const parsedInput = parseToolInput(DetectResumeInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const input = parsedInput.value
 
@@ -6997,7 +7258,7 @@ export function createUnleashDetectResumeTool(
             "FEATURE_DIR_TRAVERSAL"
           )
           if (!featureDirParam.ok) {
-            return { output: featureDirParam.failureOutput }
+            return { output: JSON.stringify(featureDirParam.failure) }
           }
           featureDirAbs = featureDirParam.abs
           // Normalize to a trailing slash so file joins and the git pathspec
@@ -7199,10 +7460,11 @@ export function createUnleashDetectResumeTool(
           ...(specReviewGateHolds === undefined
             ? {}
             : { spec_review_gate_holds: specReviewGateHolds }),
+          ...(todosDiagnostic === null ? {} : { todos_diagnostic: todosDiagnostic }),
         }
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "RESUME_DETECT_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "RESUME_DETECT_ERROR")) }
       }
     },
   })
@@ -7544,7 +7806,7 @@ export function createScanClarificationsTool(
       try {
         const parsedInput = parseToolInput(ScanClarificationsInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const input = parsedInput.value
 
@@ -7557,7 +7819,7 @@ export function createScanClarificationsTool(
           "FEATURE_DIR_TRAVERSAL"
         )
         if (!featureDirParam.ok) {
-          return { output: featureDirParam.failureOutput }
+          return { output: JSON.stringify(featureDirParam.failure) }
         }
         const featureDirAbs = featureDirParam.abs
 
@@ -7584,7 +7846,7 @@ export function createScanClarificationsTool(
         }
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "SCAN_CLARIFICATIONS_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "SCAN_CLARIFICATIONS_ERROR")) }
       }
     },
   })
@@ -7667,7 +7929,7 @@ export function createResolveClarificationTool(
       try {
         const parsedInput = parseToolInput(ResolveClarificationInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const input = parsedInput.value
 
@@ -7680,7 +7942,7 @@ export function createResolveClarificationTool(
           "FEATURE_DIR_TRAVERSAL"
         )
         if (!featureDirParam.ok) {
-          return { output: featureDirParam.failureOutput }
+          return { output: JSON.stringify(featureDirParam.failure) }
         }
         const featureDirAbs = featureDirParam.abs
 
@@ -7745,7 +8007,7 @@ export function createResolveClarificationTool(
         }
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "RESOLVE_CLARIFICATION_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "RESOLVE_CLARIFICATION_ERROR")) }
       }
     },
   })
@@ -8179,7 +8441,7 @@ export function createParseTasksTool(
       try {
         const parsedInput = parseToolInput(ParseTasksInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const input = parsedInput.value
 
@@ -8192,7 +8454,7 @@ export function createParseTasksTool(
           "TASKS_PATH_TRAVERSAL"
         )
         if (!tasksPathParam.ok) {
-          return { output: tasksPathParam.failureOutput }
+          return { output: JSON.stringify(tasksPathParam.failure) }
         }
         const tasksAbs = tasksPathParam.abs
 
@@ -8257,7 +8519,7 @@ export function createMarkTaskCompleteTool(
       try {
         const parsedInput = parseToolInput(MarkTaskCompleteInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const input = parsedInput.value
 
@@ -8268,7 +8530,7 @@ export function createMarkTaskCompleteTool(
           "TASKS_PATH_TRAVERSAL"
         )
         if (!tasksPathParam.ok) {
-          return { output: tasksPathParam.failureOutput }
+          return { output: JSON.stringify(tasksPathParam.failure) }
         }
         const tasksAbs = tasksPathParam.abs
 
@@ -8378,7 +8640,7 @@ export function createScanConflictMarkersTool(
       try {
         const parsedInput = parseToolInput(ScanConflictMarkersInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const input = parsedInput.value
 
@@ -8393,7 +8655,7 @@ export function createScanConflictMarkersTool(
             "PATHS_TRAVERSAL"
           )
           if (!pathParam.ok) {
-            return { output: pathParam.failureOutput }
+            return { output: JSON.stringify(pathParam.failure) }
           }
           const abs = pathParam.abs
           roots.push(abs)
@@ -8440,7 +8702,7 @@ export function createScanConflictMarkersTool(
         }
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "SCAN_CONFLICT_MARKERS_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "SCAN_CONFLICT_MARKERS_ERROR")) }
       }
     },
   })
@@ -8704,13 +8966,13 @@ export function createFormatUnleashExitTool(cwd: string): ReturnType<typeof tool
       try {
         const parsedInput = parseToolInput(UnleashExitInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const { variant, ...data } = parsedInput.value
         const rendered: UnleashRenderedTextData = { text: formatUnleashExit(variant, data) }
         return { output: JSON.stringify(success(rendered)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "FORMAT_UNLEASH_EXIT_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "FORMAT_UNLEASH_EXIT_ERROR")) }
       }
     },
   })
@@ -8781,7 +9043,7 @@ export function createFormatUnleashDemoTool(exec: GitExec, cwd: string): ReturnT
       try {
         const parsedInput = parseToolInput(UnleashDemoInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const input = parsedInput.value
         const rendered: UnleashRenderedTextData = { text: formatUnleashDemo(input) }
@@ -8798,7 +9060,7 @@ export function createFormatUnleashDemoTool(exec: GitExec, cwd: string): ReturnT
 
         return { output: JSON.stringify(success(rendered)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "FORMAT_UNLEASH_DEMO_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "FORMAT_UNLEASH_DEMO_ERROR")) }
       }
     },
   })
@@ -9050,7 +9312,7 @@ export function createWriteUnleashSummaryTool(exec: GitExec, cwd: string): Retur
 
         const parsedInput = parseToolInput(WriteUnleashSummaryInputSchema, args)
         if (!parsedInput.ok) {
-          return { output: parsedInput.failureOutput }
+          return { output: JSON.stringify(parsedInput.failure) }
         }
         const input = parsedInput.value
 
@@ -9172,7 +9434,7 @@ export function createWriteUnleashSummaryTool(exec: GitExec, cwd: string): Retur
         }
         return { output: JSON.stringify(success(data)) }
       } catch (err: unknown) {
-        return { output: failureFromError(err, "SUMMARY_WRITE_ERROR") }
+        return { output: JSON.stringify(failureFromError(err, "SUMMARY_WRITE_ERROR")) }
       }
     },
   })
@@ -9370,102 +9632,360 @@ export function createPreflightDeclaredChecksTool(
 }
 
 // ---------------------------------------------------------------------------
+// Dual-entry v2 registration (port port-uf-workflow-v1-v2, D1/D2/D5)
+// ---------------------------------------------------------------------------
+
+/**
+ * Structural view of one shared-registry descriptor the data-driven v2
+ * loop reads: the v1 `tool()` return with its args shape optional — the
+ * seven no-args factories omit the property at runtime, and factories
+ * without a `ReturnType<typeof tool>` annotation infer a specific
+ * generic instantiation, so the loop narrows through this single view.
+ * The v2 registration test and the binary load check assert the runtime
+ * truth this view papers over (D5: data-driven registration).
+ */
+interface SharedToolDescriptor {
+  readonly description: string
+  readonly args?: z.ZodRawShape
+  readonly execute: (
+    args: z.infer<z.ZodObject<z.ZodRawShape>>,
+    context: ToolContext,
+  ) => Promise<string | { readonly output: string }>
+}
+
+/**
+ * One v2 registration derived from a shared-registry descriptor: the
+ * descriptor itself, the JSON Schema the v2 host validates input
+ * against (UF-FR-008: generated via z.toJSONSchema, never
+ * hand-authored), and a parse closure that re-parses the host-validated
+ * raw input through the same zod object so defaults and refinements
+ * apply identically on both majors.
+ */
+interface UfWorkflowV2ToolSpec {
+  readonly name: string
+  readonly descriptor: SharedToolDescriptor
+  readonly inputJsonSchema: ReturnType<typeof z.toJSONSchema>
+  readonly parse: (raw: unknown) => z.infer<z.ZodObject<z.ZodRawShape>>
+}
+
+/**
+ * Derive one tool's v2 registration spec. No-args factories omit the
+ * args property at runtime; an empty shape covers them. The parse
+ * closure normalizes a missing raw input to `{}` so a no-args call
+ * never fails on shape, while a call missing required fields still
+ * fails closed exactly as the v1 host's zod validation would.
+ */
+function v2SpecFor(name: string, descriptor: SharedToolDescriptor): UfWorkflowV2ToolSpec {
+  const inputSchema = z.object(descriptor.args ?? {})
+  return {
+    name,
+    descriptor,
+    inputJsonSchema: z.toJSONSchema(inputSchema),
+    parse: (raw: unknown) => inputSchema.parse(raw ?? {}),
+  }
+}
+
+/**
+ * Adapt the v2 per-call context onto the v1 ToolContext shape the
+ * shared cores' execute reads (D1: the per-call fields — sessionID,
+ * messageID, agent, signal — come from the v2 call; the session-scoped
+ * fields — directory, worktree — were captured once at plugin setup).
+ * None of the 42 cores call metadata() or ask(), so the adapter stubs
+ * metadata inert and ask throws — reached only if a future core
+ * regresses, and a throw fails that call loudly instead of silently
+ * granting a permission the v2 host never asked for.
+ */
+function adaptV2ToolContext(
+  callContext: {
+    readonly sessionID: string
+    readonly messageID: string
+    readonly agent: string
+    readonly signal: AbortSignal
+  },
+  directory: string,
+): ToolContext {
+  return {
+    sessionID: callContext.sessionID,
+    messageID: callContext.messageID,
+    agent: callContext.agent,
+    directory,
+    worktree: directory,
+    abort: callContext.signal,
+    metadata: () => {},
+    ask: () => {
+      throw new Error("uf-workflow tools never request permission")
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Todos dependency diagnostic (port port-uf-workflow-v1-v2, D4 / UF-FR-010)
+// ---------------------------------------------------------------------------
+
+/**
+ * Host tool names whose presence satisfies /uf.unleash's todos dependency
+ * (UF-FR-010 / D4): v1 registers the tool as `todowrite`; v2 names it
+ * `todo` and hides it behind `experimental.todo`. Detection and the
+ * rendered diagnostic both read this list, so a future rename of the v2
+ * tool updates the message with the list, never the prose (D4: the
+ * diagnostic names the missing tool it looked for, not a hard-coded
+ * spelling).
+ */
+export const TODO_TOOL_NAMES: readonly string[] = ["todowrite", "todo"]
+
+/**
+ * Canonical todos diagnostic (UF-FR-010 / D4): names the missing tool,
+ * states that the workflow needs the todo tool, points at the config fix
+ * (`experimental.todo` in the workspace opencode config), and defers
+ * verification to `uf doctor`. One canonical text — a future `uf doctor`
+ * check MUST mirror this message rather than fork it, at which point the
+ * plugin's render becomes a no-op advisory (D4).
+ *
+ * @param missingToolNames Every alias detection looked for and did not
+ *   find — TODO_TOOL_NAMES on a host whose list carries none of them.
+ * @returns The rendered diagnostic string.
+ */
+export function todosDiagnostic(missingToolNames: readonly string[]): string {
+  const names = missingToolNames.join("/")
+  return (
+    `uf-workflow: the host todo tool (${names}) is not registered, so /uf.unleash task ` +
+    `tracking is unavailable -- the workflow needs the todo tool. The workspace opencode ` +
+    `config must carry "experimental": { "todo": true } to enable it; run uf doctor to ` +
+    `verify the environment. All uf-workflow tools stay registered -- only todo-based ` +
+    `tracking is lost.`
+  )
+}
+
+/**
+ * Render the todos diagnostic for an observed host tool list (UF-FR-010 /
+ * D4): null when any TODO_TOOL_NAMES alias is registered, otherwise the
+ * canonical message. Pure so tests assert both branches from faked lists,
+ * never a spawned binary (D4).
+ *
+ * @param hostToolNames Effective names of the host's registered tools.
+ * @returns The diagnostic, or null when the todo dependency is satisfied.
+ */
+export function todosDiagnosticForHostTools(hostToolNames: readonly string[]): string | null {
+  const present = hostToolNames.some((name) => TODO_TOOL_NAMES.includes(name))
+  return present ? null : todosDiagnostic(TODO_TOOL_NAMES)
+}
+
+/**
+ * Detect the todos diagnostic from the live v2 host (UF-FR-010 / D4):
+ * reads the Context's registered tool list through `tool.list()`. The
+ * seam is guarded, never required — a Context without `list` (the fake
+ * contexts the suites build) or a list call that rejects means the
+ * absence was not observed, so no diagnostic renders and registration is
+ * never blocked or failed (D4 rejects the throwing alternative: setup
+ * must not hide the other tools).
+ *
+ * @param tools The v2 Context's tool domain.
+ * @returns The diagnostic, or null when the host provides the tool or the
+ *   list was unreadable.
+ */
+async function detectTodosDiagnosticV2(tools: V2Plugin.Context["tool"]): Promise<string | null> {
+  if (typeof tools.list !== "function") return null
+  try {
+    const registered = await tools.list()
+    return todosDiagnosticForHostTools(registered.map((entry) => entry.name))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * v2 plugin setup (D1): capture the session directory once, build the
+ * same 42-tool registry the v1 server serves, and register each tool
+ * data-driven through the tool transform (D5) — one loop derives every
+ * editor.add entry from its shared descriptor, so the v1 registry map
+ * stays the single enumeration and the descriptions, schemas, and
+ * behavior are single-sourced. The execute wrapper zod-parses the
+ * host-validated raw input (defaults apply exactly as on v1), adapts
+ * the per-call context, and maps the v1 tool result — a string or an
+ * `{ output }` envelope — onto the v2 `{ content }` result. Disposal
+ * disposes the transform registration. Setup first probes the host
+ * tool list for the todo dependency (UF-FR-010 / D4) and threads the
+ * rendered diagnostic, when any, into the two todo-tracking tools.
+ */
+async function setupV2(context: V2Plugin.Context) {
+  const directory = context.location.directory
+  // UF-FR-010 / D4: probe the host's registered tool list before building
+  // the registry so the two todo-tracking tools can carry the diagnostic.
+  // The probe fails open — it never blocks or fails the registration
+  // below, so all 42 tools stay loadable in both branches.
+  const todosDiagnostic = await detectTodosDiagnosticV2(context.tool)
+  const registry = buildUfWorkflowRegistry(
+    directory,
+    {
+      session: context.session,
+      model: context.model,
+    },
+    todosDiagnostic,
+  )
+  const specs = Object.entries(registry.tool).map(([name, descriptor]) =>
+    v2SpecFor(name, descriptor as unknown as SharedToolDescriptor),
+  )
+  const registration = await context.tool.transform((editor) => {
+    for (const spec of specs) {
+      editor.add({
+        name: spec.name,
+        description: spec.descriptor.description,
+        input: spec.inputJsonSchema,
+        execute: async (rawInput, toolContext) => {
+          const result = await spec.descriptor.execute(
+            spec.parse(rawInput),
+            adaptV2ToolContext(toolContext, directory),
+          )
+          return { content: typeof result === "string" ? result : result.output }
+        },
+      })
+    }
+  })
+  return async () => {
+    await registration.dispose()
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Plugin entry point
 // ---------------------------------------------------------------------------
 
-/** UF Workflow plugin — provides workflow tools for review and release. */
-const UfWorkflowPlugin = {
-  id: "uf-workflow",
-  server: async (input) => {
-    const cwd = input.worktree || input.directory
-    return {
-      tool: {
-        resolve_base_ref: createResolveBaseRefTool(defaultGitExec, cwd),
-        uf_workflow_project_context: createProjectContextTool(cwd, defaultFileExists),
-        checkpoint: createCheckpointTool(defaultGitExec, cwd, { client: input.client }),
-        get_progress: createGetProgressTool(defaultGitExec, cwd),
-        clear_progress: createClearProgressTool(defaultGitExec, cwd),
-        record_human_decision: createRecordHumanDecisionTool(defaultGitExec, cwd),
-        normalize_model_name: createNormalizeModelNameTool(),
-        git_fetch: createGitFetchTool(defaultGitExec, cwd),
-        git_push: createGitPushTool(defaultGitExec, cwd),
-        git_push_force_with_lease: createGitPushForceWithLeaseTool(defaultGitExec, cwd),
-        git_merge: createGitMergeTool(defaultGitExec, cwd),
-        git_merge_abort: createGitMergeAbortTool(defaultGitExec, cwd),
-        git_rebase: createGitRebaseTool(defaultGitExec, cwd),
-        git_rebase_abort: createGitRebaseAbortTool(defaultGitExec, cwd),
-        git_conflict_files: createGitConflictFilesTool(defaultGitExec, cwd),
-        git_commit_no_edit: createGitCommitNoEditTool(defaultGitExec, cwd),
-        uf_unleash_branch_gate: createUnleashBranchGateTool(defaultGitExec, cwd, defaultFileExists),
-        uf_preflight_declared_checks: createPreflightDeclaredChecksTool(cwd, createPreflightDeclaredDependencies()),
-        uf_unleash_route_decision: createUnleashRouteDecisionTool(defaultGitExec, cwd),
-        uf_unleash_resolve_issue: createUnleashResolveIssueTool(defaultGhRunner, cwd),
-        checkout_pr_head: createCheckoutPrHeadTool(defaultGitExec, defaultGhRunner, cwd),
-        review_head_root: createReviewHeadRootTool(defaultGitExec, defaultGhRunner, cwd),
-        post_feedback_replies: createPostFeedbackRepliesTool(feedbackReplyDeps(cwd)),
-        file_feedback_issue: createFileFeedbackIssueTool(feedbackReplyDeps(cwd)),
-        post_issue_comment: createPostIssueCommentTool({ gh: defaultFeedbackGhExec, cwd }),
-        create_child_issue: createCreateChildIssueTool({ gh: defaultFeedbackGhExec, cwd }),
-        write_feedback_triage_artifact: createWriteFeedbackTriageArtifactTool(feedbackReplyDeps(cwd)),
-        resolve_accepted_review_threads: createResolveAcceptedReviewThreadsTool(reviewThreadsDeps(cwd)),
-        fetch_unresolved_thread_count: createFetchUnresolvedThreadCountTool(reviewThreadsDeps(cwd)),
-        resolve_review_thread: createResolveReviewThreadTool(reviewThreadsDeps(cwd)),
-        find_backstop_candidates: createFindBackstopCandidatesTool(reviewThreadsDeps(cwd)),
-        uf_delegate_command: createDelegateCommandTool(defaultGitExec, cwd, {
-          client: input.client,
-          readText: (path: string) => readFile(path, "utf8"),
-          fileExists: defaultFileExists,
-          // Model-matrix-delegation D5 (task 5.2): production selection
-          // seams. The classifier runs on the host-resolved session model
-          // (MM-FR-005); spawnClassifierAgentSession owns that resolution
-          // so it stays independent of the delegation's own selection.
-          modelMatrix: {
-            parseYaml: createBunYamlParser(),
-            classifierFetch: fetch,
-            classifierReadEnv: (name: string) => process.env[name],
-            spawnClassifierAgent: (context, agent, prompt, signal) =>
-              spawnClassifierAgentSession(input.client, context, agent, prompt, signal),
-          },
-        }),
-        uf_unleash_detect_resume: createUnleashDetectResumeTool(defaultGitExec, cwd, {
-          readText: (path: string) => readFile(path, "utf8"),
-          fileExists: defaultFileExists,
-          readDir: (path: string) => readdir(path),
-        }),
-        relay_spec_review_gate: createRelaySpecReviewGateTool(defaultGitExec, cwd, {
-          readText: (path: string) => readFile(path, "utf8"),
-        }),
-        scan_clarifications: createScanClarificationsTool(cwd, {
-          readText: (path: string) => readFile(path, "utf8"),
-        }),
-        resolve_clarification: createResolveClarificationTool(cwd, {
-          readText: (path: string) => readFile(path, "utf8"),
-          writeText: (path: string, contents: string) => writeFile(path, contents, "utf8"),
-        }),
-        parse_tasks: createParseTasksTool(cwd, {
-          readText: (path: string) => readFile(path, "utf8"),
-        }),
-        mark_task_complete: createMarkTaskCompleteTool(cwd, {
-          readText: (path: string) => readFile(path, "utf8"),
-          writeText: (path: string, contents: string) => writeFile(path, contents, "utf8"),
-        }),
-        scan_conflict_markers: createScanConflictMarkersTool(cwd, {
-          readText: (path: string) => readFile(path, "utf8"),
-          readDir: (path: string) => readdir(path),
-          isDirectory: async (path: string) => {
-            try {
-              return (await lstat(path)).isDirectory()
-            } catch {
-              return false
+/**
+ * Build the shared 42-tool registry both majors register (D2: one
+ * behavioral truth). The `tool: {` literal map stays the single
+ * enumeration tool-inventory parses; every entry binds the same
+ * factories with the same production seams. Only the two
+ * session-dependent tools branch on the host binding — checkpoint's
+ * budget probe and uf_delegate_command's host operations — selecting
+ * their executor by narrowing on `host.session !== undefined` (D1).
+ *
+ * @param cwd Working directory the tools operate in (worktree preferred).
+ * @param host v1 plugin client or v2 session/model domains.
+ * @param todosDiagnostic Setup-time todos diagnostic (UF-FR-010 / D4),
+ *   threaded into the two todo-tracking tools' success envelopes; null
+ *   (the v1 server default) renders nothing.
+ */
+function buildUfWorkflowRegistry(
+  cwd: string,
+  host: UfWorkflowHostBinding,
+  todosDiagnostic: string | null = null,
+) {
+  // checkpoint budget probe: the v1 client or the v2 structural
+  // adapter — both satisfy delegation-budget's ProbeClient contract.
+  const checkpointClient: PluginInput["client"] | ProbeClient =
+    host.session !== undefined ? createV2ProbeClient(host.session) : host.client
+  // Model-matrix-delegation D5 (task 5.2): production selection seams.
+  // The classifier runs on the host-resolved session model (MM-FR-005);
+  // spawnClassifierAgentSession owns that resolution so it stays
+  // independent of the delegation's own selection — on either major.
+  const delegateModelMatrix: ModelMatrixSelectionDependencies = {
+    parseYaml: createBunYamlParser(),
+    classifierFetch: fetch,
+    classifierReadEnv: (name: string) => process.env[name],
+    spawnClassifierAgent: (context, agent, prompt, signal) =>
+      spawnClassifierAgentSession(host, context, agent, prompt, signal),
+  }
+  const delegateRead = {
+    readText: (path: string) => readFile(path, "utf8"),
+    fileExists: defaultFileExists,
+  }
+  return {
+    tool: {
+      resolve_base_ref: createResolveBaseRefTool(defaultGitExec, cwd),
+      uf_workflow_project_context: createProjectContextTool(cwd, defaultFileExists),
+      checkpoint: createCheckpointTool(defaultGitExec, cwd, { client: checkpointClient }),
+      get_progress: createGetProgressTool(defaultGitExec, cwd),
+      clear_progress: createClearProgressTool(defaultGitExec, cwd),
+      record_human_decision: createRecordHumanDecisionTool(defaultGitExec, cwd),
+      normalize_model_name: createNormalizeModelNameTool(),
+      git_fetch: createGitFetchTool(defaultGitExec, cwd),
+      git_push: createGitPushTool(defaultGitExec, cwd),
+      git_push_force_with_lease: createGitPushForceWithLeaseTool(defaultGitExec, cwd),
+      git_merge: createGitMergeTool(defaultGitExec, cwd),
+      git_merge_abort: createGitMergeAbortTool(defaultGitExec, cwd),
+      git_rebase: createGitRebaseTool(defaultGitExec, cwd),
+      git_rebase_abort: createGitRebaseAbortTool(defaultGitExec, cwd),
+      git_conflict_files: createGitConflictFilesTool(defaultGitExec, cwd),
+      git_commit_no_edit: createGitCommitNoEditTool(defaultGitExec, cwd),
+      uf_unleash_branch_gate: createUnleashBranchGateTool(defaultGitExec, cwd, defaultFileExists),
+      uf_preflight_declared_checks: createPreflightDeclaredChecksTool(cwd, createPreflightDeclaredDependencies()),
+      uf_unleash_route_decision: createUnleashRouteDecisionTool(defaultGitExec, cwd),
+      uf_unleash_resolve_issue: createUnleashResolveIssueTool(defaultGhRunner, cwd),
+      checkout_pr_head: createCheckoutPrHeadTool(defaultGitExec, defaultGhRunner, cwd),
+      review_head_root: createReviewHeadRootTool(defaultGitExec, defaultGhRunner, cwd),
+      post_feedback_replies: createPostFeedbackRepliesTool(feedbackReplyDeps(cwd)),
+      file_feedback_issue: createFileFeedbackIssueTool(feedbackReplyDeps(cwd)),
+      post_issue_comment: createPostIssueCommentTool({ gh: defaultFeedbackGhExec, cwd }),
+      create_child_issue: createCreateChildIssueTool({ gh: defaultFeedbackGhExec, cwd }),
+      write_feedback_triage_artifact: createWriteFeedbackTriageArtifactTool(feedbackReplyDeps(cwd)),
+      resolve_accepted_review_threads: createResolveAcceptedReviewThreadsTool(reviewThreadsDeps(cwd)),
+      fetch_unresolved_thread_count: createFetchUnresolvedThreadCountTool(reviewThreadsDeps(cwd)),
+      resolve_review_thread: createResolveReviewThreadTool(reviewThreadsDeps(cwd)),
+      find_backstop_candidates: createFindBackstopCandidatesTool(reviewThreadsDeps(cwd)),
+      uf_delegate_command: createDelegateCommandTool(
+        defaultGitExec,
+        cwd,
+        host.session !== undefined
+          ? {
+              ...delegateRead,
+              modelMatrix: delegateModelMatrix,
+              session: host.session,
+              model: host.model,
+              todosDiagnostic,
             }
-          },
-        }),
-        format_unleash_exit: createFormatUnleashExitTool(cwd),
-        format_unleash_demo: createFormatUnleashDemoTool(defaultGitExec, cwd),
-        write_unleash_summary: createWriteUnleashSummaryTool(defaultGitExec, cwd),
-      },
-    }
-  },
+          : {
+              client: host.client,
+              ...delegateRead,
+              modelMatrix: delegateModelMatrix,
+              todosDiagnostic,
+            },
+      ),
+      uf_unleash_detect_resume: createUnleashDetectResumeTool(defaultGitExec, cwd, {
+        readText: (path: string) => readFile(path, "utf8"),
+        fileExists: defaultFileExists,
+        readDir: (path: string) => readdir(path),
+        todosDiagnostic,
+      }),
+      relay_spec_review_gate: createRelaySpecReviewGateTool(defaultGitExec, cwd, {
+        readText: (path: string) => readFile(path, "utf8"),
+      }),
+      scan_clarifications: createScanClarificationsTool(cwd, {
+        readText: (path: string) => readFile(path, "utf8"),
+      }),
+      resolve_clarification: createResolveClarificationTool(cwd, {
+        readText: (path: string) => readFile(path, "utf8"),
+        writeText: (path: string, contents: string) => writeFile(path, contents, "utf8"),
+      }),
+      parse_tasks: createParseTasksTool(cwd, {
+        readText: (path: string) => readFile(path, "utf8"),
+      }),
+      mark_task_complete: createMarkTaskCompleteTool(cwd, {
+        readText: (path: string) => readFile(path, "utf8"),
+        writeText: (path: string, contents: string) => writeFile(path, contents, "utf8"),
+      }),
+      scan_conflict_markers: createScanConflictMarkersTool(cwd, {
+        readText: (path: string) => readFile(path, "utf8"),
+        readDir: (path: string) => readdir(path),
+        isDirectory: async (path: string) => {
+          try {
+            return (await lstat(path)).isDirectory()
+          } catch {
+            return false
+          }
+        },
+      }),
+      format_unleash_exit: createFormatUnleashExitTool(cwd),
+      format_unleash_demo: createFormatUnleashDemoTool(defaultGitExec, cwd),
+      write_unleash_summary: createWriteUnleashSummaryTool(defaultGitExec, cwd),
+    },
+  }
+}
+
+/** UF Workflow plugin — provides workflow tools for review and release. */
+export const UfWorkflowPlugin = {
+  ...V2Plugin.define({ id: "uf-workflow", setup: setupV2 }),
+  server: async (input) =>
+    buildUfWorkflowRegistry(input.worktree || input.directory, { client: input.client }),
 } satisfies PluginModule
 
 export default UfWorkflowPlugin

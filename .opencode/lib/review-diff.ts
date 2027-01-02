@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path"
 import { tool } from "@opencode-ai/plugin"
 import { z } from "zod"
 
-import { defaultGitExec, type GitExec } from "./uf-workflow-types.js"
+import { defaultGitExec, isOutputBufferExceeded, type GitExec } from "./uf-workflow-types.js"
 
 /** Valid base-ref source labels. */
 export type BaseRefSource = "upstream/main" | "origin/main" | "main"
@@ -151,7 +151,17 @@ export type CaptureReviewDiffInput = { feature_dir?: string }
 const MAX_CAPTURED_FILES = 200
 const MAX_FILE_BYTES = 256 * 1024
 const MAX_TOTAL_NEW_FILE_BYTES = 1024 * 1024
-const MAX_DIFF_BYTES = 8 * 1024 * 1024
+/** Largest captured diff, in bytes; past it capture returns diff_too_large. */
+export const MAX_DIFF_BYTES = 8 * 1024 * 1024
+
+function diffTooLarge(): ReviewDiffError {
+  return {
+    error: true,
+    code: "diff_too_large",
+    message: "captured diff exceeds " + MAX_DIFF_BYTES + " bytes",
+    retryable: false,
+  }
+}
 
 function isSafeRelativePath(value: string): boolean {
   if (value.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(value)) {
@@ -251,6 +261,10 @@ export async function captureReviewDiff(
     trackedDiff = deps.exec(["diff", "--no-renames", diffTarget], deps.cwd)
     trackedNumstat = deps.exec(["diff", "--no-renames", "--numstat", diffTarget], deps.cwd)
   } catch (error) {
+    // A diff too big for the git output buffer is also over MAX_DIFF_BYTES.
+    if (isOutputBufferExceeded(error)) {
+      return diffTooLarge()
+    }
     if (mode === "base") {
       return {
         error: true,
@@ -333,12 +347,7 @@ export async function captureReviewDiff(
   const combined = sections.join("\n")
   const diffBytes = Buffer.byteLength(combined, "utf8")
   if (diffBytes > MAX_DIFF_BYTES) {
-    return {
-      error: true,
-      code: "diff_too_large",
-      message: "captured diff exceeds " + MAX_DIFF_BYTES + " bytes",
-      retryable: false,
-    }
+    return diffTooLarge()
   }
 
   const diffPath = join(deps.diffDir, "review-diff-" + deps.newId() + ".patch")

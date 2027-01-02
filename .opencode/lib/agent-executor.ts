@@ -2,23 +2,20 @@ import { type PluginInput } from "@opencode-ai/plugin"
 import { z } from "zod"
 
 import {
-  ACTIVE_WINDOW_MS,
-  DEFAULT_IDLE_POLL_MS,
   clampToBudget,
   classifySyntheticText,
-  idleDeferralExpired,
   probeSubtreeActivity,
   registerDeadline,
   registeredProbeCounters,
   resolveIdleApplicability,
   resolveInheritedBudget,
-  resolveInheritedDeadline,
-  selectRunningTool,
-  type RunningToolPart,
+  type ActivitySample,
+  type BudgetClamp,
+  type ProbeClient,
   type SyntheticTextKind,
-  unregisterDeadline,
-  unregisterProbeState,
 } from "./delegation-budget.js"
+import { createExecutorWatchdog, type TimeoutDetails, type TimeoutKind } from "./executor-watchdog.js"
+export type { TimeoutDetails, TimeoutKind, PerTaskResumeHint } from "./executor-watchdog.js"
 import { normalizeStormThreshold } from "./model-matrix.js"
 import { type DerivedPerTaskTimeout, type PerTaskTimeoutProvenanceRecord } from "./run-timeout.js"
 
@@ -36,7 +33,7 @@ export const MAX_ERROR_LENGTH = 4_096
  * preamble-plus-excerpt error message inside MAX_ERROR_LENGTH.
  */
 export const MAX_PRESERVED_FINAL_TEXT_LENGTH = 2_048
-export const CLEANUP_ABORT_TIMEOUT_MS = 5_000
+export { CLEANUP_ABORT_TIMEOUT_MS } from "./executor-watchdog.js"
 export const DEFAULT_TIMEOUT_MILLISECONDS = 600_000
 /**
  * Wall-clock timeout ceiling shared by invoke_agent and every
@@ -114,32 +111,7 @@ export interface InvocationProvenance {
   readonly read_only: boolean
 }
 
-/**
- * Which limit ended a run (delegation-timeout-budgets D4,
- * compaction-storm D2): the wall clock, the idle (no-progress) window, an
- * exhausted inherited budget that prevented the run from starting, or the
- * compaction-storm threshold (one session's run of consecutive compactions
- * with no substantive progress, DELEG-FR-002).
- */
-export type TimeoutKind = "wall_clock" | "idle" | "budget" | "storm"
 
-/**
- * Advisory resume hint for a timed-out per-task delegation
- * (per-task-delegation-budgets design D3, PTB-FR-003): the files the
- * child touched and the tasks it marked complete since the delegation
- * started, assembled by diffing already-observable state — the
- * worktree diff or session file tracking and the tasks.md checkbox
- * state — never by semantic analysis, and never carrying message
- * content (Constitution V). The hint is advisory input to the
- * executor-owned bounded retry (DE-005): the retry prompt relays it
- * verbatim; no semantic merge is attempted.
- */
-export interface PerTaskResumeHint {
-  /** Repository-relative paths modified since the delegation started. */
-  readonly files_modified: readonly string[]
-  /** Task identifiers marked complete since the delegation started. */
-  readonly tasks_completed: readonly string[]
-}
 
 /**
  * Executor-owned bounded-retry provenance
@@ -163,54 +135,6 @@ export interface PerTaskRetryRecord {
   readonly resume_relayed: boolean
 }
 
-/** Limit details attached to runs that ended by a limit (timeout, storm, or exhausted budget; design D4). */
-export interface TimeoutDetails {
-  readonly kind: TimeoutKind
-  /** Wall clock actually applied, after any budget clamp. */
-  readonly effective_ms: number
-  /** Wall clock the caller requested. */
-  readonly requested_ms: number
-  /** True when the inherited parent budget reduced the wall clock. */
-  readonly budget_clamped: boolean
-  /** Idle window, or null when the idle watchdog was disabled. */
-  readonly idle_timeout_ms: number | null
-  /** Milliseconds from run start to the abort. */
-  readonly elapsed_ms: number
-  /** Milliseconds since the last observed activity change, or null when never probed. */
-  readonly last_progress_ms_ago: number | null
-  /** Progress observed within ACTIVE_WINDOW_MS of the abort; null when never probed. */
-  readonly child_active: boolean | null
-  /** A question tool call was pending in the subtree at the last probe. */
-  readonly pending_question: boolean
-  /**
-  /**
-   * Tool name of the running part with the lexicographically smallest
-   * partId at abort time (DT-FR-015), validated against
-   * RUNNING_TOOL_NAME_PATTERN; null when no part was running or the
-   * selected name failed validation (invalid names are never carried
-   * verbatim, Constitution V).
-   */
-  readonly running_tool: string | null
-  /**
-   * The storming session for `kind: "storm"` details — the counted session
-   * holding the highest per-session run of consecutive compactions
-   * (compaction-storm design D3, DELEG-FR-002) — or null for every
-   * non-storm kind. Both storm paths record it at abort: the normalized
-   * threshold is at least 2 and the fold pairs every positive maximum with
-   * its holding session, so the id is present whenever a storm fires.
-   */
-  readonly storm_session_id: string | null
-  /**
-   * Advisory per-task resume hint (per-task-delegation-budgets D3,
-   * PTB-FR-003): the files the child modified and the tasks it
-   * completed since the delegation started. Present only on per-task
-   * delegation results that ended by the wall clock, the idle
-   * watchdog, or an exhausted budget; null when the underlying state
-   * was unreadable (fail-closed, per D4 of #950). Absent for every
-   * non-per-task caller.
-   */
-  readonly resume?: PerTaskResumeHint | null
-}
 
 /**
  * Durable resume state carried by `context_thrash` failures (compaction-storm
@@ -342,6 +266,51 @@ export interface ExecutorDependencies {
   /** Clock seam for budget and idle arithmetic (default Date.now). */
   readonly now?: () => number
 }
+
+/**
+ * Attempt-scoped executor dependencies: every ExecutorDependencies field
+ * except the v1 client. The per-task wrapper derives these per attempt
+ * (timeout, idle window, checkpoint step, wall-clock deferral) and hands
+ * them to the attempt seam, so a client-major adapter (v2) can run the
+ * same per-task lifecycle through its own executor without this module
+ * importing it — agent-executor-v2.ts imports this one, and the reverse
+ * import would create a cycle.
+ */
+export type AttemptDeps = Omit<ExecutorDependencies, "client">
+
+/**
+ * One child-session attempt executed by the per-task wrapper: the tail
+ * of executeAgentSession. The v1 default runs the shared v1 executor; a
+ * v2 adapter binds the same contract through executeAgentSessionV2 via
+ * this seam.
+ */
+export type AttemptRunner = (
+  deps: AttemptDeps,
+  agent: string,
+  promptText: string,
+  model: ModelIdentity,
+  variant: string | undefined,
+  read_only: boolean,
+  provenance: InvocationProvenance,
+) => Promise<InvokeAgentResult>
+
+/**
+ * Dependencies for the per-task delegation wrapper. The v1 branch is the
+ * existing ExecutorDependencies (client required, attempt seam optional
+ * and unused); the v2 branch substitutes the structural probe client
+ * used for budget resolution plus an attempt seam bound to the v2
+ * executor. Narrowing on `runAttempt !== undefined` selects the branch.
+ */
+export type PerTaskDelegationDependencies =
+  | (ExecutorDependencies & {
+      readonly probeClient?: ProbeClient
+      readonly runAttempt?: undefined
+    })
+  | (Omit<ExecutorDependencies, "client"> & {
+      readonly client?: undefined
+      readonly probeClient: ProbeClient
+      readonly runAttempt: AttemptRunner
+    })
 
 /** Context required for host model resolution via parent session introspection. */
 export interface HostResolutionContext {
@@ -476,7 +445,7 @@ export function responseText(parts: readonly PromptPart[]): string {
 }
 
 /** Debugging name of the matched synthetic wrapper shape (design D3). */
-function syntheticTextName(kind: SyntheticTextKind): string {
+export function syntheticTextName(kind: SyntheticTextKind): string {
   return kind === "compaction-summary" ? "compaction-summary wrapper" : "synthetic continuation prompt"
 }
 
@@ -488,7 +457,7 @@ function syntheticTextName(kind: SyntheticTextKind): string {
  * threshold-meeting accounting always names a session; the null arm is a
  * defensive fallback for the nullable sample field, not a reachable state.
  */
-function stormSessionClause(sessionID: string | null): string {
+export function stormSessionClause(sessionID: string | null): string {
   return sessionID === null ? "in an unidentified session" : `in session ${sessionID}`
 }
 
@@ -656,225 +625,33 @@ export async function executeAgentSession(
   read_only: boolean,
   provenance: InvocationProvenance,
 ): Promise<InvokeAgentResult> {
-  const now = deps.now ?? Date.now
-  const startedAt = now()
-  const idleMilliseconds = deps.idleTimeoutMilliseconds
-  // Per-task wall-clock deferral (per-task-delegation-budgets D2,
-  // PTB-FR-002): armed only by the per-task delegation executor for a
-  // child of a budgeted ancestor carrying an idle window; every other
-  // caller keeps the absolute wall clock from #930/#950.
-  const deferWallClock = deps.deferWallClockWhileActive === true
-  // Compaction-storm threshold (DELEG-FR-002, design D2): the probe's
-  // per-session compaction accounting is shared with the idle watchdog
-  // (DT-FR-002); N consecutive compactions without intervening substantive
-  // progress in one counted session abort the child with a retryable
-  // context_thrash failure naming that session. Normalized here (not
-  // trusted from the caller) so a badly injected value can neither
-  // disable the detector nor fire it instantly.
-  const stormThreshold = normalizeStormThreshold(deps.stormThreshold)
-  // Recorded the moment the interval detector aborts (design D3): the
-  // per-session maximum and the session holding it, so the failure
-  // envelope names the storming session.
-  let stormCompactions = 0
-  let stormSessionID: string | null = null
+  const watchdog = await createExecutorWatchdog({
+    probeClient: deps.client,
+    sessionID: deps.sessionID,
+    directory: deps.directory,
+    parentAbort: deps.parentAbort,
+    timeoutMilliseconds: deps.timeoutMilliseconds,
+    idleTimeoutMilliseconds: deps.idleTimeoutMilliseconds,
+    idlePollMilliseconds: deps.idlePollMilliseconds,
+    deferWallClockWhileActive: deps.deferWallClockWhileActive,
+    stormThreshold: deps.stormThreshold,
+    now: deps.now,
+    interruptChild: async (id, signal) => {
+      await deps.client.session.abort({
+        path: { id },
+        query: { directory: deps.directory },
+        signal,
+      })
+    },
+  })
 
-  // Hierarchical budget (delegation-timeout-budgets D1): a nested run
-  // never outlives the deadline its parent child session registered.
-  const inheritedDeadline = await resolveInheritedDeadline(
-    deps.client,
-    deps.sessionID,
-    deps.directory,
-    deps.parentAbort,
-  )
-  const budget = clampToBudget(deps.timeoutMilliseconds, inheritedDeadline, startedAt)
-  const effectiveMilliseconds = budget.effectiveMs
-
-  // Two progress anchors (DT-FR-013/014): lastFingerprintChangeAt feeds
-  // the idle and deferral math (only a fingerprint change moves it),
-  // while lastProgressAt additionally counts a running tool part as
-  // activity within the deferral bound so the envelope's
-  // last_progress_ms_ago and child_active reflect a quiet-but-healthy
-  // long tool call.
-  let lastProgressAt = startedAt
-  let lastFingerprintChangeAt = startedAt
-  let lastFingerprint: string | null = null
-  let probed = false
-  let pendingQuestion = false
-  let runningTools: readonly RunningToolPart[] = []
-  const timeoutDetails = (kind: TimeoutKind, stormSession: string | null = null): TimeoutDetails => {
-    const at = now()
-    return {
-      kind,
-      effective_ms: effectiveMilliseconds,
-      requested_ms: deps.timeoutMilliseconds,
-      budget_clamped: budget.clamped,
-      idle_timeout_ms: idleMilliseconds ?? null,
-      elapsed_ms: at - startedAt,
-      last_progress_ms_ago: probed ? at - lastProgressAt : null,
-      child_active: !probed ? null : kind !== "idle" && at - lastProgressAt <= ACTIVE_WINDOW_MS,
-      pending_question: pendingQuestion,
-      running_tool: selectRunningTool(runningTools),
-      // The storming session rides the envelope only on the storm kind;
-      // every other kind carries null even if a call site passed a value
-      // (design D3: non-null on both storm paths, null otherwise).
-      storm_session_id: kind === "storm" ? stormSession : null,
-    }
+  if (watchdog.budget.exhausted) {
+    return budgetExhaustedResult(provenance, watchdog.budget, watchdog.timeoutDetails)
   }
 
-  if (budget.exhausted) {
-    return {
-      ...failedResult(
-        provenance,
-        "budget_exhausted",
-        `parent delegation budget exhausted (${budget.effectiveMs} ms left after the reserve); ` +
-          "return to the caller so it can resume from durable state",
-        false,
-      ),
-      timeout: timeoutDetails("budget"),
-    }
-  }
-
-  const linkedAbort = new AbortController()
-  let abortCause: "cancelled" | "timeout" | "idle" | "storm" | null = null
+  watchdog.arm()
+  const linkedAbort = watchdog.linkedAbort
   let childID: string | null = null
-  let cleanupAbort = Promise.resolve()
-
-  const abortChild = (): void => {
-    if (childID === null) {
-      return
-    }
-    const id = childID
-    cleanupAbort = cleanupAbort.then(async () => {
-      const cleanupController = new AbortController()
-      const cleanupTimeout = setTimeout(() => cleanupController.abort(), CLEANUP_ABORT_TIMEOUT_MS)
-      try {
-        await deps.client.session.abort({
-          path: { id },
-          query: { directory: deps.directory },
-          signal: cleanupController.signal,
-        })
-      } catch {
-        // Cleanup is best-effort because the primary cancellation result remains authoritative.
-      } finally {
-        clearTimeout(cleanupTimeout)
-      }
-    })
-  }
-  const cancelFromParent = (): void => {
-    abortCause = "cancelled"
-    linkedAbort.abort(deps.parentAbort.reason)
-    abortChild()
-  }
-  // Wall clock with per-task deferral (per-task-delegation-budgets
-  // D2, PTB-FR-002): in deferral mode an expired clock holds while
-  // the child is progressing — activity within ACTIVE_WINDOW_MS,
-  // which the probe maintains for running tool parts inside their
-  // DT-FR-014 deferral bound — and re-arms for one activity window,
-  // so the abort lands within one window of activity stopping and a
-  // run whose probes keep failing (stale activity) cannot defer
-  // forever. Out of deferral mode the clock stays absolute exactly
-  // as in #930/#950.
-  const onWallClockExpired = (): void => {
-    if (deferWallClock && probed && now() - lastProgressAt <= ACTIVE_WINDOW_MS) {
-      wallClockTimer = setTimeout(onWallClockExpired, ACTIVE_WINDOW_MS)
-      return
-    }
-    // A late wall-clock timer must not overwrite an abort cause
-    // already recorded by the idle watchdog or a parent
-    // cancellation: the catch block classifies the result from
-    // `abortCause`, and the first cause wins. `linkedAbort.abort`
-    // is idempotent, so relaying the timeout stays safe either way.
-    if (abortCause === null) {
-      abortCause = "timeout"
-    }
-    linkedAbort.abort(new Error("invoke_agent run timed out"))
-    abortChild()
-  }
-  let wallClockTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(onWallClockExpired, effectiveMilliseconds)
-
-  // Activity probe (design D2): a changed subtree fingerprint is progress
-  // for the idle watchdog, and the same probe folds the compaction
-  // accounting the storm detector consumes (DELEG-FR-002). A failed probe
-  // neither resets nor advances the idle clock, so only a successful,
-  // unchanged sample can end the run. The storm detector is always armed,
-  // so the probe runs even when the idle watchdog is disabled.
-  // `settled` flips as soon as the child's prompt returns (and again in
-  // finally), so a probe still in flight when the run ends can never
-  // abort a finished child or relabel its result.
-  let sampling = false
-  let settled = false
-  const sample = async (): Promise<void> => {
-    if (settled || sampling || childID === null || abortCause !== null) {
-      return
-    }
-    sampling = true
-    try {
-      const activity = await probeSubtreeActivity(deps.client, childID, deps.directory, linkedAbort.signal)
-      if (activity === null || settled || abortCause !== null) {
-        return
-      }
-      probed = true
-      pendingQuestion = activity.pendingQuestion
-      // Running parts ride the executor state before any early return
-      // so every abort path reports the tools observed at the last
-      // probe (DT-FR-015: running_tool for every kind).
-      runningTools = activity.runningTools
-      // Compaction-storm detector (DELEG-FR-002, design D2): one counted
-      // session with N consecutive compaction markers and no intervening
-      // substantive progress — reads and failed non-read calls never reset
-      // the accounting — aborts the child well before wall-clock
-      // exhaustion. The signal is the highest per-session run, never a
-      // subtree sum, so parallel read-heavy siblings each below the
-      // threshold cannot abort the delegation (issue #1125). Checked
-      // before the idle logic so a storm is diagnosed as a storm, not a
-      // generic stall.
-      if (activity.maxSessionCompactionsSinceProgress >= stormThreshold) {
-        stormCompactions = activity.maxSessionCompactionsSinceProgress
-        stormSessionID = activity.stormSessionID
-        abortCause = "storm"
-        linkedAbort.abort(new Error("invoke_agent run hit the compaction-storm threshold"))
-        abortChild()
-        return
-      }
-      const at = now()
-      if (activity.fingerprint !== lastFingerprint) {
-        lastFingerprint = activity.fingerprint
-        lastProgressAt = at
-        lastFingerprintChangeAt = at
-        return
-      }
-      const deferralExpired = idleDeferralExpired(activity.runningTools, idleMilliseconds, lastFingerprintChangeAt, at)
-      // DT-FR-013: a running tool part counts as activity for the
-      // envelope's progress fields even with an unchanged fingerprint,
-      // within the DT-FR-014 deferral bound (deferral only ever holds
-      // while a tool runs), so last_progress_ms_ago stays at the
-      // polling interval while a quiet long tool call is deferred.
-      if (!deferralExpired) {
-        lastProgressAt = at
-      }
-      // Idle abort (DT-FR-002/DT-FR-014): no fingerprint change for the
-      // idle window AND the running-tool deferral bound expired. A true
-      // stall between tool calls has no running parts and defers
-      // nothing; a quiet long tool call holds idle until its deferral
-      // bound (earliest observable deadline + grace, else the fixed cap
-      // from the last fingerprint change). Wall clock remains the
-      // absolute backstop either way.
-      if (idleMilliseconds !== undefined && at - lastFingerprintChangeAt >= idleMilliseconds && deferralExpired) {
-        abortCause = "idle"
-        linkedAbort.abort(new Error("invoke_agent run made no progress"))
-        abortChild()
-      }
-    } finally {
-      sampling = false
-    }
-  }
-  const probePoll = setInterval(() => void sample(), deps.idlePollMilliseconds ?? DEFAULT_IDLE_POLL_MS)
-
-  if (deps.parentAbort.aborted) {
-    cancelFromParent()
-  } else {
-    deps.parentAbort.addEventListener("abort", cancelFromParent, { once: true })
-  }
 
   /** Attach childSessionID to any result returned after session creation. */
   const withChild = (result: InvokeAgentResult): InvokeAgentResult =>
@@ -893,13 +670,14 @@ export async function executeAgentSession(
     if (childID === null) {
       return failedResult(provenance, "child_create_failed", responseFailure("create child session", created), true)
     }
+    watchdog.childID = childID
     // Nested runs inside this child inherit its absolute deadline (D1)
     // and, when this run carries an idle watchdog, its idle window
     // (per-task-delegation-budgets D2): the registry entry is the one
     // place a nested per-task call resolves both from.
-    registerDeadline(childID, startedAt + effectiveMilliseconds, idleMilliseconds)
+    registerDeadline(childID, watchdog.startedAt + watchdog.effectiveMilliseconds, deps.idleTimeoutMilliseconds)
     if (linkedAbort.signal.aborted) {
-      abortChild()
+      watchdog.abortChild()
       throw linkedAbort.signal.reason
     }
 
@@ -915,7 +693,7 @@ export async function executeAgentSession(
       body,
       signal: linkedAbort.signal,
     })
-    settled = true
+    watchdog.markSettled()
     // Reclassify abort-driven empty responses as cancellation, not prompt failure.
     if (linkedAbort.signal.aborted) {
       throw linkedAbort.signal.reason
@@ -995,111 +773,43 @@ export async function executeAgentSession(
     // session, naming that session; when that probe cannot run, the
     // accounting the interval probes already folded is the best available
     // answer.
-    const syntheticKind = classifySyntheticText(text)
-    if (syntheticKind !== null) {
-      const finalSample = await probeSubtreeActivity(deps.client, childID, deps.directory, linkedAbort.signal)
-      const accounting = finalSample ?? registeredProbeCounters(childID)
-      const compactions = accounting?.maxSessionCompactionsSinceProgress ?? 0
-      const stormSession = accounting?.stormSessionID ?? null
-      // The preserved excerpt is the final message text alone -- never the
-      // cached prefix or earlier context -- truncated to the documented
-      // bound; failedResult routes it through sanitizeInvocationError so
-      // secrets and home paths are redacted before it reaches the error.
-      const preserved = text.slice(0, MAX_PRESERVED_FINAL_TEXT_LENGTH)
-      const structure = syntheticTextName(syntheticKind)
-      if (compactions >= stormThreshold) {
-        return withChild({
-          ...failedResult(
-            provenance,
-            "context_thrash",
-            `invoke_agent final text structurally matches a ${structure} and the storm threshold was met ` +
-              `(${compactions} consecutive compaction events with no substantive progress ` +
-              `${stormSessionClause(stormSession)}, storm threshold ${stormThreshold}); reclassified from ` +
-              `success so the caller can resume from durable state. Preserved final text: ${preserved}`,
-            true,
-            "failed",
-            "",
-            usage,
-          ),
-          timeout: timeoutDetails("storm", stormSession),
-          resume: {
-            project_path: deps.directory,
-            agent_name: agent,
-            pending_checkpoint_step: deps.checkpointStep ?? null,
-          },
-        })
-      }
-      return withChild(
-        failedResult(
-          provenance,
-          "synthetic_final_text",
-          `invoke_agent final text structurally matches a ${structure}, not a real completion; ` +
-            `reclassified from success as retryable. Preserved final text: ${preserved}`,
-          true,
-          "failed",
-          "",
-          usage,
-        ),
-      )
+    const syntheticResult = await shapeSyntheticFinalText({
+      probeFinal: () => probeSubtreeActivity(deps.client, childID as string, deps.directory, linkedAbort.signal),
+      childID,
+      text,
+      usage,
+      provenance,
+      directory: deps.directory,
+      agent,
+      stormThreshold: deps.stormThreshold,
+      checkpointStep: deps.checkpointStep,
+      timeoutDetails: watchdog.timeoutDetails,
+      withChild,
+    })
+    if (syntheticResult !== null) {
+      return syntheticResult
     }
 
     return withChild({ status: "success", text, usage, error: null, provenance, finish_reason: finishReason })
   } catch (error: unknown) {
-    if (abortCause === "timeout") {
-      return withChild({
-        ...failedResult(provenance, "timeout", "invoke_agent run timed out", true),
-        timeout: timeoutDetails("wall_clock"),
-      })
-    }
-    if (abortCause === "idle") {
-      return withChild({
-        ...failedResult(
-          provenance,
-          "idle_timeout",
-          `invoke_agent run made no progress for ${idleMilliseconds} ms`,
-          true,
-        ),
-        timeout: timeoutDetails("idle"),
-      })
-    }
-    if (abortCause === "storm") {
-      return withChild({
-        ...failedResult(
-          provenance,
-          "context_thrash",
-          `invoke_agent run recorded ${stormCompactions} consecutive compaction events ` +
-            `with no substantive progress ${stormSessionClause(stormSessionID)} ` +
-            `(storm threshold ${stormThreshold}); aborting so the caller can resume from durable state`,
-          true,
-        ),
-        timeout: timeoutDetails("storm", stormSessionID),
-        resume: {
-          project_path: deps.directory,
-          agent_name: agent,
-          pending_checkpoint_step: deps.checkpointStep ?? null,
-        },
-      })
-    }
-    if (abortCause === "cancelled") {
-      return withChild(failedResult(provenance, "cancelled", "invoke_agent run was cancelled", false, "cancelled"))
-    }
-    return withChild(failedResult(provenance, "invocation_failed", errorText(error), true))
+    return shapeAbortCauseResult({
+      abortCause: watchdog.abortCause,
+      idleTimeoutMilliseconds: deps.idleTimeoutMilliseconds,
+      stormCompactions: watchdog.stormCompactions,
+      stormSessionID: watchdog.stormSessionID,
+      stormThreshold: deps.stormThreshold,
+      provenance,
+      directory: deps.directory,
+      agent,
+      checkpointStep: deps.checkpointStep,
+      timeoutDetails: watchdog.timeoutDetails,
+      withChild,
+      error,
+    })
   } finally {
-    settled = true
-    if (wallClockTimer !== undefined) {
-      clearTimeout(wallClockTimer)
-    }
-    clearInterval(probePoll)
-    if (childID !== null) {
-      unregisterDeadline(childID)
-      // Drop the probe accounting with the deadline: the registry is keyed
-      // by child session id and every run probes now that the storm
-      // detector is always armed, so finished children must not accumulate
-      // accounting state.
-      unregisterProbeState(childID)
-    }
-    deps.parentAbort.removeEventListener("abort", cancelFromParent)
-    await cleanupAbort
+    // Tear the watchdog down: stops the probe and the wall clock,
+    // unregisters the child deadline and drops its probe accounting.
+    await watchdog.dispose()
   }
 }
 
@@ -1328,7 +1038,8 @@ async function renderResumePreamble(
  * "implement" plus a positive phase). Other callers of
  * executeAgentSession are untouched.
  *
- * @param deps Injected client, session context, and timeout boundary.
+ * @param deps Injected client (v1) or probe/attempt binding (v2),
+ *   session context, and timeout boundary.
  * @param agent Manifest-declared agent name the child runs as.
  * @param promptText Resolved prompt text to deliver to the child session.
  * @param model Resolved model identity for the child session.
@@ -1342,7 +1053,7 @@ async function renderResumePreamble(
  *   provenance, and the resume hint on timeout terminations.
  */
 export async function executePerTaskDelegation(
-  deps: ExecutorDependencies,
+  deps: PerTaskDelegationDependencies,
   agent: string,
   promptText: string,
   model: ModelIdentity,
@@ -1356,7 +1067,19 @@ export async function executePerTaskDelegation(
   // Hierarchical budget (D2): resolve the ancestor entry before any
   // child session exists, so the fail-fast below can refuse to spawn
   // and the idle applicability can inherit through the same entry.
-  const inherited = await resolveInheritedBudget(deps.client, deps.sessionID, deps.directory, deps.parentAbort)
+  // Budget resolution runs on the v1 client or the adapter's structural
+  // probe client (v2): both satisfy delegation-budget's ProbeClient
+  // contract, so the inherited-deadline walk is identical on either major.
+  const budgetClient = deps.probeClient ?? deps.client
+  if (budgetClient === undefined) {
+    return failedResult(
+      provenance,
+      "client_binding_missing",
+      "per-task delegation requires a v1 client or a v2 probe client binding",
+      false,
+    )
+  }
+  const inherited = await resolveInheritedBudget(budgetClient, deps.sessionID, deps.directory, deps.parentAbort)
   const requestedMs = perTask.derivation?.effectiveMs ?? deps.timeoutMilliseconds
   const budget = clampToBudget(requestedMs, inherited === null ? null : inherited.deadlineMs, startedAt)
   // Idle applicability (D2, PTB-FR-002): an explicit window wins,
@@ -1417,22 +1140,21 @@ export async function executePerTaskDelegation(
   // window — and unregisters it when the run ends. Both the first
   // attempt and the bounded retry run through this wiring, so they
   // share the inherited budget and idle semantics.
-  const runAttempt = (prompt: string): Promise<InvokeAgentResult> =>
-    executeAgentSession(
-      {
-        ...deps,
-        timeoutMilliseconds: requestedMs,
-        idleTimeoutMilliseconds: idleMilliseconds,
-        checkpointStep: deps.checkpointStep ?? perTask.checkpointStep,
-        deferWallClockWhileActive: inherited !== null && idleMilliseconds !== undefined,
-      },
-      agent,
-      prompt,
-      model,
-      variant,
-      read_only,
-      provenance,
-    )
+  const attemptOverrides = {
+    timeoutMilliseconds: requestedMs,
+    idleTimeoutMilliseconds: idleMilliseconds,
+    checkpointStep: deps.checkpointStep ?? perTask.checkpointStep,
+    deferWallClockWhileActive: inherited !== null && idleMilliseconds !== undefined,
+  }
+  const runAttempt = (prompt: string): Promise<InvokeAgentResult> => {
+    // v2 adapter path: the bound attempt seam receives the same
+    // attempt-scoped fields (client excluded) and runs its own executor.
+    if (deps.runAttempt !== undefined) {
+      return deps.runAttempt({ ...deps, ...attemptOverrides }, agent, prompt, model, variant, read_only, provenance)
+    }
+    // v1 default: the shared executor over the full dependencies.
+    return executeAgentSession({ ...deps, ...attemptOverrides }, agent, prompt, model, variant, read_only, provenance)
+  }
   // PTB-FR-004: every result under a budgeted ancestor carries the
   // remaining budget at result time; unbudgeted runs omit the field.
   // Recomputed at each attempt's result-assembly time.
@@ -1481,4 +1203,168 @@ export async function executePerTaskDelegation(
     ...retried,
     retry: { first_attempt_kind: first.timeout.kind, resume_relayed: relayed },
   })
+}
+
+// ── Shared outcome shaping (dual v1/v2 executors) ─────────
+
+/**
+ * Budget-exhausted result shared by both executors: a nested run never
+ * outlives the deadline its parent child session registered.
+ */
+export function budgetExhaustedResult(
+  provenance: InvocationProvenance,
+  budget: BudgetClamp,
+  timeoutDetails: (kind: TimeoutKind, stormSession?: string | null) => TimeoutDetails,
+): InvokeAgentResult {
+  return {
+    ...failedResult(
+      provenance,
+      "budget_exhausted",
+      `parent delegation budget exhausted (${budget.effectiveMs} ms left after the reserve); ` +
+        "return to the caller so it can resume from durable state",
+      false,
+    ),
+    timeout: timeoutDetails("budget"),
+  }
+}
+
+export interface SyntheticFinalTextDeps {
+  /** Probe the child session's end state (returns null when the probe cannot run). */
+  readonly probeFinal: () => Promise<ActivitySample | null>
+  /** Child session id for the probe-accounting fallback when probeFinal returns null. */
+  readonly childID: string | null
+  readonly text: string
+  readonly usage: InvocationUsage | null
+  readonly provenance: InvocationProvenance
+  readonly directory: string
+  readonly agent: string
+  /** Raw (un-normalized) storm threshold; normalized inside. */
+  readonly stormThreshold: number | undefined
+  readonly checkpointStep?: string
+  readonly timeoutDetails: (kind: TimeoutKind, stormSession?: string | null) => TimeoutDetails
+  readonly withChild: (result: InvokeAgentResult) => InvokeAgentResult
+}
+
+/**
+ * Shared final-text success guard (compaction-storm design D3). A child
+ * whose final message is a compaction summary or the synthetic
+ * continuation prompt is not a real completion, so it MUST NOT map to
+ * success. Returns null when the text is not synthetic (a legitimate
+ * completion), so callers fall through to their success result.
+ */
+export async function shapeSyntheticFinalText(deps: SyntheticFinalTextDeps): Promise<InvokeAgentResult | null> {
+  const syntheticKind = classifySyntheticText(deps.text)
+  if (syntheticKind === null) {
+    return null
+  }
+  const finalSample = await deps.probeFinal()
+  const accounting = finalSample ?? (deps.childID === null ? undefined : registeredProbeCounters(deps.childID))
+  const compactions = accounting?.maxSessionCompactionsSinceProgress ?? 0
+  const stormSession = accounting?.stormSessionID ?? null
+  // The preserved excerpt is the final message text alone -- never the
+  // cached prefix or earlier context -- truncated to the documented
+  // bound; failedResult routes it through sanitizeInvocationError so
+  // secrets and home paths are redacted before it reaches the error.
+  const preserved = deps.text.slice(0, MAX_PRESERVED_FINAL_TEXT_LENGTH)
+  const structure = syntheticTextName(syntheticKind)
+  const threshold = normalizeStormThreshold(deps.stormThreshold)
+  if (compactions >= threshold) {
+    return deps.withChild({
+      ...failedResult(
+        deps.provenance,
+        "context_thrash",
+        `invoke_agent final text structurally matches a ${structure} and the storm threshold was met ` +
+          `(${compactions} consecutive compaction events with no substantive progress ` +
+          `${stormSessionClause(stormSession)}, storm threshold ${threshold}); reclassified from ` +
+          `success so the caller can resume from durable state. Preserved final text: ${preserved}`,
+        true,
+        "failed",
+        "",
+        deps.usage,
+      ),
+      timeout: deps.timeoutDetails("storm", stormSession),
+      resume: {
+        project_path: deps.directory,
+        agent_name: deps.agent,
+        pending_checkpoint_step: deps.checkpointStep ?? null,
+      },
+    })
+  }
+  return deps.withChild(
+    failedResult(
+      deps.provenance,
+      "synthetic_final_text",
+      `invoke_agent final text structurally matches a ${structure}, not a real completion; ` +
+        `reclassified from success as retryable. Preserved final text: ${preserved}`,
+      true,
+      "failed",
+      "",
+      deps.usage,
+    ),
+  )
+}
+
+
+export interface AbortCauseResultDeps {
+  readonly abortCause: "cancelled" | "timeout" | "idle" | "storm" | null
+  readonly idleTimeoutMilliseconds: number | undefined
+  readonly stormCompactions: number
+  readonly stormSessionID: string | null
+  /** Raw (un-normalized) storm threshold; normalized inside. */
+  readonly stormThreshold: number | undefined
+  readonly provenance: InvocationProvenance
+  readonly directory: string
+  readonly agent: string
+  readonly checkpointStep?: string
+  readonly timeoutDetails: (kind: TimeoutKind, stormSession?: string | null) => TimeoutDetails
+  readonly withChild: (result: InvokeAgentResult) => InvokeAgentResult
+  readonly error: unknown
+}
+
+/**
+ * Map the watchdog's recorded abort cause (or an unexpected error) to the
+ * limit-ended result shape shared by both executors. First cause wins;
+ * causes are recorded by the watchdog, never overwritten by later ones.
+ */
+export function shapeAbortCauseResult(deps: AbortCauseResultDeps): InvokeAgentResult {
+  if (deps.abortCause === "timeout") {
+    return deps.withChild({
+      ...failedResult(deps.provenance, "timeout", "invoke_agent run timed out", true),
+      timeout: deps.timeoutDetails("wall_clock"),
+    })
+  }
+  if (deps.abortCause === "idle") {
+    return deps.withChild({
+      ...failedResult(
+        deps.provenance,
+        "idle_timeout",
+        `invoke_agent run made no progress for ${deps.idleTimeoutMilliseconds} ms`,
+        true,
+      ),
+      timeout: deps.timeoutDetails("idle"),
+    })
+  }
+  if (deps.abortCause === "storm") {
+    const threshold = normalizeStormThreshold(deps.stormThreshold)
+    return deps.withChild({
+      ...failedResult(
+        deps.provenance,
+        "context_thrash",
+        `invoke_agent run recorded ${deps.stormCompactions} consecutive compaction events ` +
+          `with no substantive progress ${stormSessionClause(deps.stormSessionID)} ` +
+          `(storm threshold ${threshold}); aborting so the caller can resume from durable state`,
+        true,
+      ),
+      timeout: deps.timeoutDetails("storm", deps.stormSessionID),
+      resume: {
+        project_path: deps.directory,
+        agent_name: deps.agent,
+        pending_checkpoint_step: deps.checkpointStep ?? null,
+      },
+    })
+  }
+  if (deps.abortCause === "cancelled") {
+    return deps.withChild(failedResult(deps.provenance, "cancelled", "invoke_agent run was cancelled", false, "cancelled"))
+  }
+  return deps.withChild(failedResult(deps.provenance, "invocation_failed", errorText(deps.error), true))
 }

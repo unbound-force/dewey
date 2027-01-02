@@ -39,7 +39,6 @@
  * ancestor keep their unchanged behavior.
  */
 
-import { type PluginInput } from "@opencode-ai/plugin"
 
 // ── Constants ────────────────────────────────────────────────
 
@@ -132,7 +131,34 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "gl
 const REGISTRY_KEY = Symbol.for("unbound-force.delegation-budget")
 const PROBE_REGISTRY_KEY = Symbol.for("unbound-force.delegation-budget.probe")
 
-type Client = PluginInput["client"]
+/**
+ * Structural client surface the budget and probe helpers need. Both
+ * the v1 plugin client (`@opencode-ai/plugin` PluginInput["client"])
+ * and the v2 session adapter (agent-executor-v2.ts) satisfy it; the
+ * v1 envelope shape (`{ data?: ... }` responses) is the contract, so
+ * the v2 adapter mirrors it.
+ */
+export interface ProbeClient {
+  readonly session?: {
+    readonly get?: (args: {
+      readonly path: { readonly id: string }
+      readonly query?: { readonly directory?: string }
+      readonly signal?: AbortSignal
+    }) => Promise<{ readonly data?: { readonly parentID?: string } }>
+    readonly messages?: (args: {
+      readonly path: { readonly id: string }
+      readonly query?: { readonly directory?: string; readonly limit?: number }
+      readonly signal?: AbortSignal
+    }) => Promise<{ readonly data?: ReadonlyArray<unknown> }>
+    readonly children?: (args: {
+      readonly path: { readonly id: string }
+      readonly query?: { readonly directory?: string }
+      readonly signal?: AbortSignal
+    }) => Promise<{ readonly data?: ReadonlyArray<{ readonly id: string; readonly time?: { readonly created?: number } }> }>
+  }
+}
+
+type Client = ProbeClient
 
 // ── Deadline registry ────────────────────────────────────────
 

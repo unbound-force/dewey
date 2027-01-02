@@ -2106,3 +2106,104 @@ function chatCompletionsContent(body: string): string | null {
   const content = (message as Record<string, unknown>).content
   return typeof content === "string" ? content : null
 }
+
+// ── Agent definition temperature (v2 carriage source) ────────
+
+/**
+ * Repository-relative directory holding agent definition files — the
+ * same definitions `.opencode/agents/<name>.md` whose frontmatter
+ * `temperature` value the v1 host applies natively at session start.
+ */
+export const AGENTS_DIRECTORY = ".opencode/agents"
+
+/** Agent names that may address a definition file: name characters only, so no path traversal. */
+const AGENT_DEFINITION_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+/** Frontmatter delimiter line: exactly three dashes, optional trailing whitespace. */
+const AGENT_FRONTMATTER_DELIMITER = /^---[ \t]*\r?$/
+
+/** Frontmatter `temperature:` line: a bare non-negative decimal number. */
+const AGENT_TEMPERATURE_LINE_PATTERN = /^temperature:[ \t]*(\d+(?:\.\d+)?|\.\d+)[ \t]*\r?$/
+
+/** Injectable dependencies for reading an agent definition's temperature. */
+export interface AgentTemperatureDependencies {
+  /** Reads a project-relative file; absence rejects with an ENOENT-coded error. */
+  readonly readText: (relativePath: string) => Promise<string>
+}
+
+/**
+ * Extract the frontmatter `temperature` value from an agent definition.
+ *
+ * The v1 host reads `.opencode/agents/<name>.md` frontmatter and applies
+ * `temperature` to the model request itself; v2 does not send it from the
+ * definition (spec 039 FR-012 status at port time), so the port must read
+ * the same source value and carry it through its own transport (design D6:
+ * the `context` session hook or a model variant — port-review-dispatch
+ * task 2.5). This parser is the runtime-agnostic source of that value:
+ * pure text parsing with no runtime dependency, shared by both adapters'
+ * dispatch paths.
+ *
+ * Accepted shape: a `---`-delimited frontmatter block starting on the
+ * first line, containing a `temperature: <number>` line. Anything else —
+ * no frontmatter, an unclosed block, a quoted or negative value, a
+ * non-numeric value — resolves to null so the caller falls back to the
+ * host default exactly as v1 does when the key is absent.
+ *
+ * @param markdown The agent definition file's full text.
+ * @returns The declared temperature, or null when absent or malformed.
+ */
+export function parseAgentTemperature(markdown: string): number | null {
+  const lines = markdown.split("\n")
+  if (lines.length === 0 || !AGENT_FRONTMATTER_DELIMITER.test(lines[0])) {
+    return null
+  }
+  let temperature: number | null = null
+  for (const line of lines.slice(1)) {
+    if (AGENT_FRONTMATTER_DELIMITER.test(line)) {
+      // Closing delimiter: the frontmatter block is well-formed; the
+      // first declared temperature (if any) is the answer.
+      return temperature
+    }
+    if (temperature === null) {
+      const match = AGENT_TEMPERATURE_LINE_PATTERN.exec(line)
+      if (match !== null) {
+        temperature = Number(match[1])
+      }
+    }
+  }
+  // Unclosed frontmatter block: not a valid definition.
+  return null
+}
+
+/**
+ * Read an agent definition's declared temperature.
+ *
+ * Composes the deps-injected file read with parseAgentTemperature. The
+ * lookup is advisory by design: a missing, unreadable, or malformed
+ * definition resolves to null and the dispatch proceeds with the host
+ * default temperature — matching v1 semantics, where the host applies
+ * frontmatter only when a well-formed definition exists, and never fails
+ * a dispatch over temperature. Agent names are validated against the
+ * definition-name pattern before any path is read, so untrusted agent
+ * names cannot traverse outside AGENTS_DIRECTORY.
+ *
+ * @param deps Injected read seam (the loadModelMatrix pattern).
+ * @param agent The agent's definition name (file stem under AGENTS_DIRECTORY).
+ * @returns The declared temperature, or null when absent, unreadable, or malformed.
+ */
+export async function readAgentTemperature(
+  deps: AgentTemperatureDependencies,
+  agent: string,
+): Promise<number | null> {
+  if (!AGENT_DEFINITION_NAME_PATTERN.test(agent)) {
+    return null
+  }
+  let markdown: string
+  try {
+    markdown = await deps.readText(`${AGENTS_DIRECTORY}/${agent}.md`)
+  } catch {
+    return null
+  }
+  return parseAgentTemperature(markdown)
+}
+
